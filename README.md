@@ -6,6 +6,28 @@
 
 前往 [GitHub Releases](https://github.com/DongSheng831/SnapVault/releases/latest) 下载单文件可执行程序 `SnapVault.exe`（Windows 10/11 x64 Native AOT 编译，**无需安装 .NET 运行时**，双击即可后台运行，左键单击系统托盘图标或按 `Alt+Shift+S` 打开控制面板）。
 
+## 效果预览
+
+### 1. 软件控制面板 & 全链路操作提示 (HUD)
+Win11 Acrylic 自绘主控台，整合 2×3 快捷工作台、快捷键冲突检测/录制、偏好开关与最近操作动态；每次截图、折叠、OCR、贴图或设置变更均会在右下角弹出不抢焦点、鼠标穿透的操作提示。
+
+![SnapVault 控制面板与操作提示](docs/images/01-control-panel-hud.png)
+
+### 2. 截屏矢量标注 · 智能脱敏 · 废话“一刀折叠”
+标注态下自动识别手机号/邮箱/密钥并打上圆角细腻马赛克（点击可单独还原），按住 `Ctrl` 纵向拖选冗余内容即可预览并一刀裁剪吸合。
+
+![截屏标注与一刀折叠](docs/images/02-capture-fold-redact.png)
+
+### 3. 一刀折叠 + 极简装裱导出成品
+Direct2D 离屏将选区上下两段无缝吸合，并在接缝处绘制极简波浪折痕线；配合极简装裱一键生成圆角阴影渐变底板分享图，`Ctrl+Z` 可随时撤销恢复原图。
+
+![一刀折叠与极简装裱成品](docs/images/04-clean-share-fold.png)
+
+### 4. 临时存放库 · 桌面贴图拉帘比对 · 毛玻璃便签
+支持多选横向/纵向拼图、OCR 关键词秒搜、跨应用拖出投递，以及支持左右拉帘/差值比对、贴图内划词复制与滚轮缩放的桌面贴图和毛玻璃便签。
+
+![临时存放库与桌面贴图便签](docs/images/03-vault-pins-notes.png)
+
 ## 默认快捷键
 
 ### 全局快捷键（默认 Alt 系）
