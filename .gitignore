@@ -1,0 +1,13 @@
+# Build artifacts
+bin/
+obj/
+publish/
+
+# IDE & user-specific files
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+*.tmp
+*.pdb

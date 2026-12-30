@@ -1,0 +1,2275 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SnapVault - 极简轻量截图与临时存放库原型</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Inter"', '"Microsoft YaHei UI"', 'system-ui', 'sans-serif'],
+            mono: ['"JetBrains Mono"', 'Consolas', 'monospace']
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    * { box-sizing: border-box; user-select: none; }
+    input, textarea, .selectable-text { user-select: text; }
+
+    body {
+      margin: 0;
+      overflow: hidden;
+      font-family: "Inter", "Microsoft YaHei UI", system-ui, sans-serif;
+    }
+
+    /* Windows 11 风格桌面壁纸 */
+    .desktop-bg {
+      background:
+        radial-gradient(circle at 18% 22%, rgba(56, 189, 248, 0.22), transparent 42%),
+        radial-gradient(circle at 82% 28%, rgba(139, 92, 246, 0.22), transparent 45%),
+        radial-gradient(circle at 50% 88%, rgba(16, 185, 129, 0.14), transparent 48%),
+        linear-gradient(135deg, #0b1020 0%, #111827 50%, #0f172a 100%);
+    }
+    html:not(.dark) .desktop-bg {
+      background:
+        radial-gradient(circle at 18% 22%, rgba(59, 130, 246, 0.18), transparent 45%),
+        radial-gradient(circle at 82% 28%, rgba(168, 85, 247, 0.16), transparent 45%),
+        linear-gradient(135deg, #e0f2fe 0%, #eef2ff 52%, #f1f5f9 100%);
+    }
+
+    /* Win11 亚克力毛玻璃材质 */
+    .acrylic {
+      background: rgba(24, 24, 28, 0.78);
+      backdrop-filter: blur(26px) saturate(160%);
+      -webkit-backdrop-filter: blur(26px) saturate(160%);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    html:not(.dark) .acrylic {
+      background: rgba(250, 250, 252, 0.82);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      box-shadow: 0 18px 42px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+    }
+
+    /* 临时存放库滑入动画 */
+    .vault-panel {
+      transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), opacity 140ms ease;
+      transform: translateX(16px);
+      opacity: 0;
+      pointer-events: none;
+    }
+    .vault-panel.open {
+      transform: translateX(0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .vault-panel.drag-fade {
+      opacity: 0.15 !important;
+      pointer-events: none !important;
+    }
+
+    /* 极细滚动条 */
+    .thin-scroll::-webkit-scrollbar { width: 4px; height: 4px; }
+    .thin-scroll::-webkit-scrollbar-track { background: transparent; }
+    .thin-scroll::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.32); border-radius: 999px; }
+
+    /* 桌面贴图与差值比对 */
+    .pin-diff-mode { mix-blend-mode: difference; }
+    .pin-window {
+      position: fixed;
+      z-index: 40;
+      border-radius: 10px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+      transition: box-shadow 120ms ease;
+    }
+    .pin-window.active-pin {
+      box-shadow: 0 18px 46px rgba(59, 130, 246, 0.35), 0 0 0 1.5px rgba(96, 165, 250, 0.65);
+    }
+
+    /* 贴图内划词层 */
+    .pin-ocr-span {
+      position: absolute;
+      color: transparent;
+      cursor: text;
+      user-select: text;
+      line-height: 1.1;
+      white-space: nowrap;
+      border-radius: 2px;
+    }
+    .pin-ocr-span::selection {
+      background: rgba(59, 130, 246, 0.45);
+      color: transparent;
+    }
+
+    /* 捕获态光标 */
+    .capture-cursor { cursor: crosshair; }
+  </style>
+</head>
+<body class="desktop-bg h-screen w-screen text-zinc-900 dark:text-zinc-100 select-none overflow-hidden">
+
+  <!-- ==================== 模拟桌面工作区 ==================== -->
+  <main id="desktopArea" class="w-full h-full pt-5 pb-14 px-4 sm:px-6 flex flex-col lg:flex-row gap-4 items-stretch justify-center max-w-[1380px] mx-auto">
+
+    <!-- 左侧：模拟微信窗口（支持直接拖入截图发送） -->
+    <section id="wechatWindow" data-snap-target="true" data-snap-label="微信聊天窗口" data-snap-source="WeChat"
+      class="w-full lg:w-[40%] max-w-[460px] rounded-2xl bg-white/90 dark:bg-[#19191b]/90 border border-zinc-200/80 dark:border-white/[0.08] shadow-2xl flex flex-col overflow-hidden transition ring-2 ring-transparent">
+      <!-- 微信标题栏 -->
+      <div class="h-11 px-4 border-b border-zinc-200/70 dark:border-white/[0.07] flex items-center justify-between bg-zinc-50/70 dark:bg-white/[0.02]">
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
+          <span class="text-xs font-semibold">微信 · 产品研发群 (12)</span>
+        </div>
+        <span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">可拖入截图发送</span>
+      </div>
+
+      <!-- 聊天记录 -->
+      <div id="wechatMessages" class="flex-1 p-4 space-y-3 overflow-y-auto thin-scroll text-xs">
+        <div class="flex items-start gap-2.5">
+          <div class="w-7 h-7 rounded-lg bg-blue-500/20 text-blue-500 flex items-center justify-center font-bold shrink-0">林</div>
+          <div class="max-w-[82%] bg-zinc-100 dark:bg-zinc-800/90 rounded-2xl rounded-tl-sm px-3 py-2 leading-relaxed">
+            把刚才接口调试台的脱敏截图发群里一下，顺便把性能表也贴出来。
+          </div>
+        </div>
+
+        <div class="flex items-start gap-2.5">
+          <div class="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-500 flex items-center justify-center font-bold shrink-0">陈</div>
+          <div onclick="copyDemoText('顺丰取件码：8-3-4029（南门丰巢柜）\n测试环境：ssh root@10.0.8.24 -p 2202')"
+            class="max-w-[82%] bg-zinc-100 dark:bg-zinc-800/90 hover:ring-1 hover:ring-amber-400/70 cursor-pointer rounded-2xl rounded-tl-sm px-3 py-2 leading-relaxed transition"
+            title="点击复制到剪贴板，然后按 Alt+P 钉成毛玻璃便签">
+            <div class="font-medium text-amber-600 dark:text-amber-400 mb-0.5">📌 点击我复制文本 → 按 Alt+P 变便签</div>
+            <div class="font-mono text-[11px] opacity-90">顺丰取件码：8-3-4029（南门丰巢柜）</div>
+            <div class="font-mono text-[11px] opacity-80">ssh root@10.0.8.24 -p 2202</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 拖拽提示底栏 -->
+      <div id="wechatDropHint" class="px-4 py-2.5 border-t border-zinc-200/70 dark:border-white/[0.07] bg-zinc-50/50 dark:bg-white/[0.02] flex items-center justify-between text-[11px] text-zinc-400">
+        <span>从右侧临时存放库拖图到这里松手即发</span>
+        <span class="font-mono text-[10px] opacity-70">CF_HDROP + PNG</span>
+      </div>
+    </section>
+
+    <!-- 右侧：模拟代码与接口调试台（带 V1/V2 切换、敏感信息与 3x3 表格） -->
+    <section id="devWindow" data-snap-target="true" data-snap-label="接口调试台窗口" data-snap-source="VSCode · DevTools"
+      class="flex-1 max-w-[720px] rounded-2xl bg-white/92 dark:bg-[#14161c]/92 border border-zinc-200/80 dark:border-white/[0.08] shadow-2xl flex flex-col overflow-hidden">
+      <!-- 调试台标题栏（含 V1/V2 切换，用于叠图比对 Diff Pin） -->
+      <div class="h-11 px-4 border-b border-zinc-200/70 dark:border-white/[0.07] flex items-center justify-between bg-zinc-50/70 dark:bg-white/[0.02]">
+        <div class="flex items-center gap-2">
+          <div class="flex gap-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-rose-400/80"></span>
+            <span class="w-2.5 h-2.5 rounded-full bg-amber-400/80"></span>
+            <span class="w-2.5 h-2.5 rounded-full bg-emerald-400/80"></span>
+          </div>
+          <span class="text-xs font-semibold ml-1">接口与配置调试台 · Production</span>
+        </div>
+
+        <div class="flex items-center gap-1.5 text-[11px]">
+          <span class="text-zinc-400 hidden sm:inline">界面版本(叠图测试):</span>
+          <button id="btnVerV1" onclick="setDevVersion('v1')" class="px-2 py-0.5 rounded-md bg-blue-500 text-white font-medium transition">V1</button>
+          <button id="btnVerV2" onclick="setDevVersion('v2')" class="px-2 py-0.5 rounded-md bg-zinc-500/15 hover:bg-zinc-500/25 text-zinc-500 dark:text-zinc-300 font-medium transition">V2</button>
+        </div>
+      </div>
+
+      <!-- 调试台主体 -->
+      <div class="flex-1 p-4 space-y-3.5 overflow-y-auto thin-scroll">
+
+        <!-- 区块 1：账户与敏感配置卡片（触发智能脱敏） -->
+        <div id="sensitiveCard" data-snap-target="true" data-snap-label="敏感配置卡片" data-snap-source="DevTools · Secrets"
+          class="rounded-xl p-3.5 bg-zinc-100/80 dark:bg-white/[0.03] border border-zinc-200/70 dark:border-white/[0.07]">
+          <div class="flex items-center justify-between mb-2.5">
+            <span class="text-xs font-semibold flex items-center gap-1.5">
+              <span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span>
+              商户凭证与结算概览
+            </span>
+            <span id="devBalance" class="font-mono text-sm font-bold text-emerald-600 dark:text-emerald-400" data-sensitive="金额">¥128,450.00</span>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono">
+            <div class="px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-black/25 flex items-center justify-between">
+              <span class="text-zinc-400">API_KEY</span>
+              <span class="text-rose-500 dark:text-rose-400" data-sensitive="API Key">sk-live-9f8a7c2e41b0</span>
+            </div>
+            <div class="px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-black/25 flex items-center justify-between">
+              <span class="text-zinc-400">MOBILE</span>
+              <span class="text-blue-600 dark:text-blue-300" data-sensitive="手机号">138-8899-6621</span>
+            </div>
+            <div class="px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-black/25 flex items-center justify-between">
+              <span class="text-zinc-400">EMAIL</span>
+              <span class="text-indigo-500 dark:text-indigo-300" data-sensitive="邮箱">ops@snapvault.io</span>
+            </div>
+            <div class="px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-black/25 flex items-center justify-between">
+              <span class="text-zinc-400">NODE_IP</span>
+              <span id="devNodeIp" class="text-amber-600 dark:text-amber-300" data-sensitive="IP地址">192.168.10.42</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 区块 2：3×3 接口性能监控表（Alt+T 单击秒提 TSV 表格） -->
+        <div id="perfTableBox" data-snap-target="true" data-snap-label="接口性能表格 (TSV)" data-snap-source="DevTools · Metrics" data-is-table="true"
+          class="rounded-xl p-3.5 bg-zinc-100/80 dark:bg-white/[0.03] border border-zinc-200/70 dark:border-white/[0.07]">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-semibold">接口性能监控（按秒提字单击即出表格）</span>
+            <span id="devVersionTag" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-500">build-v1.0</span>
+          </div>
+          <table class="w-full text-left text-[11px] font-mono border-collapse">
+            <thead>
+              <tr class="border-b border-zinc-300/60 dark:border-white/10 text-zinc-400">
+                <th class="py-1.5 font-medium">接口路径</th>
+                <th class="py-1.5 font-medium">P95 延迟</th>
+                <th class="py-1.5 font-medium">成功率</th>
+              </tr>
+            </thead>
+            <tbody id="perfTableBody" class="divide-y divide-zinc-200/50 dark:divide-white/[0.05]">
+              <tr><td class="py-1.5">/api/v2/capture</td><td class="py-1.5 text-emerald-500">11.4 ms</td><td class="py-1.5">99.98%</td></tr>
+              <tr><td class="py-1.5">/api/v2/ocr/local</td><td class="py-1.5 text-blue-400">42.8 ms</td><td class="py-1.5">99.92%</td></tr>
+              <tr><td class="py-1.5">/api/v2/vault/sync</td><td class="py-1.5 text-amber-400">18.2 ms</td><td class="py-1.5">99.85%</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- 区块 3：错误日志块 -->
+        <div id="errorLogBox" data-snap-target="true" data-snap-label="报错日志面板" data-snap-source="Terminal · Log"
+          class="rounded-xl p-3 bg-zinc-900 text-zinc-200 font-mono text-[11px] leading-relaxed border border-white/[0.07]">
+          <div class="text-rose-400">[ERROR 14:22:08] HTTP 403 Forbidden - Token expired on gateway-02</div>
+          <div class="text-zinc-400">at SnapVault.Capture.DxgiCapturer.AcquireNextFrame() line 142</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== 右侧边缘防误触热区（中间 40%，停顿 300ms 触发） ==================== -->
+  <div id="edgeTriggerZone"
+    class="fixed right-0 top-[30%] h-[40%] w-2.5 z-30 flex items-center justify-end group"
+    title="鼠标停顿 300ms 呼出临时存放库">
+    <div id="edgeIndicator" class="w-1 h-16 rounded-l-full bg-blue-500/35 group-hover:bg-blue-500/80 transition-all"></div>
+  </div>
+
+  <!-- ==================== 亚克力悬浮临时存放库 (Floating Vault) ==================== -->
+  <aside id="vaultPanel" class="vault-panel fixed right-3 top-3 bottom-12 w-[320px] max-w-[92vw] z-40 rounded-2xl acrylic flex flex-col overflow-hidden">
+    <!-- 顶部极简控制栏 -->
+    <div class="h-11 px-2.5 border-b border-zinc-200/60 dark:border-white/[0.08] flex items-center gap-1.5 shrink-0">
+      <div class="flex-1 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900/[0.05] dark:bg-white/[0.06]">
+        <svg class="w-3.5 h-3.5 text-zinc-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="vaultSearchInput" type="text" placeholder="搜文字 / 来源应用..."
+          class="w-full bg-transparent text-xs outline-none placeholder:text-zinc-400">
+        <button id="clearSearchBtn" onclick="clearSearch()" class="hidden text-zinc-400 hover:text-zinc-200 text-[10px]">✕</button>
+      </div>
+
+      <button id="vaultStarFilterBtn" onclick="toggleStarFilter()" class="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-zinc-500/15 text-zinc-400 transition" title="仅看星标">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+      </button>
+
+      <button id="vaultIncognitoBtn" onclick="toggleIncognito()" class="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-purple-500/15 text-zinc-400 transition" title="无痕模式">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
+      </button>
+
+      <button id="vaultPinBtn" onclick="toggleVaultPinned()" class="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-blue-500/15 text-zinc-400 transition" title="固定面板（失焦不自动收起）">
+        <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+      </button>
+    </div>
+
+    <!-- 无痕模式提示条 -->
+    <div id="incognitoBanner" class="hidden px-3 py-1 bg-purple-500/20 border-b border-purple-400/25 text-[11px] text-purple-300 flex items-center justify-between shrink-0">
+      <span>无痕模式 · 新截图仅进剪贴板，不落盘</span>
+      <button onclick="toggleIncognito()" class="underline hover:text-white ml-2">关闭</button>
+    </div>
+
+    <!-- 快捷筛选胶囊 -->
+    <div id="quickFilterBar" class="hidden px-2.5 py-1.5 border-b border-zinc-200/40 dark:border-white/[0.06] flex items-center gap-1.5 text-[10px] shrink-0">
+      <button onclick="setQuickFilter('all')" class="qf-btn px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-400">全部</button>
+      <button onclick="setQuickFilter('starred')" class="qf-btn px-2 py-0.5 rounded-full bg-zinc-500/15 text-zinc-400 hover:text-zinc-200">仅星标</button>
+      <button onclick="setQuickFilter('ocr')" class="qf-btn px-2 py-0.5 rounded-full bg-zinc-500/15 text-zinc-400 hover:text-zinc-200">含文字</button>
+    </div>
+
+    <!-- 单列卡片流 -->
+    <div id="vaultList" class="flex-1 overflow-y-auto thin-scroll p-2.5 space-y-2.5"></div>
+
+    <!-- 多选拼图操作栏（选中 >= 2 张时浮现） -->
+    <div id="multiSelectBar" class="hidden px-2.5 py-2 border-t border-blue-500/30 bg-blue-500/10 flex items-center justify-between text-[11px] shrink-0">
+      <span id="multiSelectCount" class="font-medium text-blue-400">已选 2 张</span>
+      <div class="flex items-center gap-1.5">
+        <button onclick="stitchSelected('horizontal')" class="px-2 py-1 rounded-md bg-blue-500 hover:bg-blue-600 text-white font-medium transition">横向对比</button>
+        <button onclick="stitchSelected('vertical')" class="px-2 py-1 rounded-md bg-indigo-500 hover:bg-indigo-600 text-white font-medium transition">纵向步骤</button>
+        <button onclick="clearMultiSelect()" class="px-1.5 py-1 rounded-md hover:bg-zinc-500/20 text-zinc-400">取消</button>
+      </div>
+    </div>
+
+    <!-- 底部轻量状态条 -->
+    <div id="vaultFooter" class="h-7 px-3 border-t border-zinc-200/60 dark:border-white/[0.08] flex items-center justify-between text-[10px] text-zinc-400 shrink-0">
+      <span id="vaultCountText">0 / 50 张 · Ctrl+点击可多选拼图</span>
+      <button onclick="clearUnstarred()" class="hover:text-rose-400 transition">清空未星标</button>
+    </div>
+  </aside>
+
+  <!-- ==================== 底部极简任务栏 + 系统托盘 ==================== -->
+  <footer class="fixed bottom-0 inset-x-0 h-10 z-30 acrylic border-x-0 border-b-0 rounded-none px-4 flex items-center justify-between text-xs">
+    <div class="flex items-center gap-2 text-[11px] text-zinc-400">
+      <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+      <span class="hidden sm:inline">Win11 任务计划提权常驻 · 待机内存 12.4 MB · </span>
+      <span id="clipboardStatusText" class="text-zinc-600 dark:text-zinc-300 truncate max-w-[260px] sm:max-w-[380px]">剪贴板：顺丰取件码：8-3-4029（按 Alt+P 钉便签）</span>
+    </div>
+
+    <div class="relative flex items-center gap-2">
+      <button id="trayIconBtn" onclick="toggleTrayMenu(event)" class="relative p-1.5 rounded-lg hover:bg-zinc-500/15 transition flex items-center gap-1.5" title="SnapVault 系统托盘">
+        <svg class="w-4 h-4 text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+        <span id="trayIncognitoDot" class="hidden absolute top-1 right-1 w-2 h-2 rounded-full bg-purple-500 ring-2 ring-zinc-900"></span>
+      </button>
+
+      <!-- 托盘右键/点击菜单 -->
+      <div id="trayMenu" class="hidden absolute bottom-10 right-0 w-52 rounded-xl acrylic py-1.5 text-xs shadow-2xl z-50">
+        <div class="px-3 py-1 text-[10px] text-zinc-400">SnapVault · Native AOT</div>
+        <div class="my-1 border-t border-zinc-200/60 dark:border-white/[0.08]"></div>
+        <button onclick="closeTrayMenu(); startCapture('standard')" class="w-full px-3 py-1.5 hover:bg-blue-500/15 flex items-center justify-between"><span>开始截图</span><span id="trayKbdCapture" class="text-[10px] text-zinc-400 font-mono">Alt+A</span></button>
+        <button onclick="closeTrayMenu(); startCapture('silentOcr')" class="w-full px-3 py-1.5 hover:bg-emerald-500/15 flex items-center justify-between"><span>无图秒提字</span><span id="trayKbdOcr" class="text-[10px] text-zinc-400 font-mono">Alt+T</span></button>
+        <button onclick="closeTrayMenu(); pinClipboard()" class="w-full px-3 py-1.5 hover:bg-amber-500/15 flex items-center justify-between"><span>万物皆可钉</span><span id="trayKbdPin" class="text-[10px] text-zinc-400 font-mono">Alt+P</span></button>
+        <button onclick="closeTrayMenu(); toggleVault()" class="w-full px-3 py-1.5 hover:bg-blue-500/15 flex items-center justify-between"><span>临时存放库</span><span id="trayKbdVault" class="text-[10px] text-zinc-400 font-mono">Alt+Space</span></button>
+        <div class="my-1 border-t border-zinc-200/60 dark:border-white/[0.08]"></div>
+        <button onclick="closeTrayMenu(); openShortcutModal()" class="w-full px-3 py-1.5 hover:bg-blue-500/15 flex items-center justify-between"><span>自定义快捷键...</span><span class="text-[10px] text-blue-400">防冲突</span></button>
+        <button onclick="toggleIncognito()" class="w-full px-3 py-1.5 hover:bg-purple-500/15 flex items-center justify-between"><span>无痕模式</span><span id="trayIncognitoState" class="text-[10px] text-zinc-400">关</span></button>
+        <button onclick="closeTrayMenu(); toggleTheme()" class="w-full px-3 py-1.5 hover:bg-zinc-500/15 flex items-center justify-between"><span>切换深浅色</span><span class="text-[10px] text-zinc-400">外观</span></button>
+        <div class="my-1 border-t border-zinc-200/60 dark:border-white/[0.08]"></div>
+        <div class="px-3 py-1 text-[10px] text-emerald-400 flex items-center justify-between"><span>开机静默提权自启</span><span>✓ 已启用</span></div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- ==================== 卡片右键菜单 ==================== -->
+  <div id="cardContextMenu" class="hidden fixed z-50 w-48 rounded-xl acrylic py-1.5 text-xs shadow-2xl">
+    <button onclick="ctxAction('copy')" class="w-full px-3 py-1.5 hover:bg-blue-500/15 flex justify-between"><span>复制图片</span><span class="text-[10px] text-zinc-400 font-mono">Ctrl+C</span></button>
+    <button onclick="ctxAction('pin')" class="w-full px-3 py-1.5 hover:bg-blue-500/15 flex justify-between"><span>钉在桌面贴图</span><span class="text-[10px] text-zinc-400 font-mono">P</span></button>
+    <button onclick="ctxAction('ocr')" class="w-full px-3 py-1.5 hover:bg-blue-500/15 flex justify-between"><span>提取文字 (OCR)</span><span class="text-[10px] text-zinc-400 font-mono">T</span></button>
+    <div class="my-1 border-t border-zinc-200/60 dark:border-white/[0.08]"></div>
+    <button onclick="ctxAction('edit')" class="w-full px-3 py-1.5 hover:bg-blue-500/15 flex justify-between"><span>二次编辑标注</span><span class="text-[10px] text-zinc-400 font-mono">E</span></button>
+    <button onclick="ctxAction('cleanShare')" class="w-full px-3 py-1.5 hover:bg-blue-500/15 flex justify-between"><span>✨ 一键极简装裱</span><span class="text-[10px] text-amber-400">分享图</span></button>
+    <div class="my-1 border-t border-zinc-200/60 dark:border-white/[0.08]"></div>
+    <button onclick="ctxAction('star')" class="w-full px-3 py-1.5 hover:bg-blue-500/15 flex justify-between"><span>星标锁定 / 取消</span><span class="text-[10px] text-zinc-400 font-mono">S</span></button>
+    <button onclick="ctxAction('delete')" class="w-full px-3 py-1.5 hover:bg-rose-500/20 text-rose-400 flex justify-between"><span>删除</span><span class="text-[10px] opacity-70 font-mono">Del</span></button>
+  </div>
+
+  <!-- ==================== 全屏截屏遮罩层 ==================== -->
+  <div id="captureOverlay" class="hidden fixed inset-0 z-50 capture-cursor">
+    <canvas id="captureCanvas" class="w-full h-full block"></canvas>
+
+    <!-- 放大镜取色器 -->
+    <div id="magnifier" class="hidden fixed pointer-events-none z-50 rounded-xl overflow-hidden acrylic p-1.5 w-[136px] shadow-2xl">
+      <div class="relative w-[124px] h-[84px] rounded-lg overflow-hidden bg-black">
+        <canvas id="magCanvas" width="124" height="84" class="w-full h-full"></canvas>
+        <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+          <div class="w-3 h-3 border border-blue-400 bg-blue-400/20"></div>
+        </div>
+      </div>
+      <div class="mt-1 flex items-center justify-between text-[10px] font-mono px-0.5">
+        <span id="magCoords" class="text-zinc-400">0, 0</span>
+        <span id="magHex" class="text-blue-400">#000000</span>
+      </div>
+    </div>
+
+    <!-- 顶部极简提示条 -->
+    <div id="captureBanner" class="fixed top-4 left-1/2 -translate-x-1/2 pointer-events-none px-3.5 py-1.5 rounded-full acrylic text-[11px] text-zinc-200 flex items-center gap-2 shadow-xl">
+      <span id="captureBannerText">悬停自动吸附，单击即选 · 双击复制 · 右键撤销/退出</span>
+    </div>
+
+    <!-- 紧凑标注工具栏 -->
+    <div id="captureToolbar" class="hidden fixed z-50 acrylic rounded-xl px-1.5 py-1 flex items-center gap-0.5 shadow-2xl text-xs">
+      <button data-tool="rect" onclick="setTool('rect')" class="tool-btn p-1.5 rounded-lg hover:bg-white/10" title="矩形">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/></svg>
+      </button>
+      <button data-tool="arrow" onclick="setTool('arrow')" class="tool-btn p-1.5 rounded-lg hover:bg-white/10" title="箭头">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 19 19 5M10 5h9v9"/></svg>
+      </button>
+      <button data-tool="mosaic" onclick="setTool('mosaic')" class="tool-btn p-1.5 rounded-lg hover:bg-white/10" title="马赛克">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+      </button>
+      <button data-tool="step" onclick="setTool('step')" class="tool-btn p-1.5 rounded-lg hover:bg-white/10" title="序号气泡 (1, 2, 3)">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M10.5 9.5 12 8v8"/></svg>
+      </button>
+      <button data-tool="spotlight" onclick="setTool('spotlight')" class="tool-btn p-1.5 rounded-lg hover:bg-amber-500/20 text-amber-400" title="聚光灯聚焦 (快捷键 L)">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2"/></svg>
+      </button>
+
+      <span class="w-px h-4 bg-white/15 mx-1"></span>
+
+      <!-- 智能脱敏按钮（检测到敏感信息时亮起红点） -->
+      <button id="btnAutoRedact" onclick="triggerAutoRedact()" class="relative p-1.5 rounded-lg hover:bg-amber-500/20 text-zinc-200 transition" title="一键智能脱敏（自动遮挡手机号/密钥/金额/IP，点击遮罩可单独取消）">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span id="redactDot" class="hidden absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+      </button>
+
+      <!-- 一键极简装裱开关 -->
+      <button id="btnCleanShare" onclick="toggleCleanShareMode()" class="p-1.5 rounded-lg hover:bg-indigo-500/20 text-zinc-200 transition" title="开启极简装裱（自动加圆角、阴影与留白底板）">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>
+      </button>
+
+      <button onclick="undoAnnotation()" class="p-1.5 rounded-lg hover:bg-white/10" title="撤销 (Ctrl+Z / 右键)">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+      </button>
+
+      <span class="w-px h-4 bg-white/15 mx-1"></span>
+
+      <button onclick="finishCapture('pin')" class="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 font-medium transition" title="钉在桌面（支持滚轮缩放、划词复制、按 D 差值比对）">贴图</button>
+      <button onclick="finishCapture('ocr')" class="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 font-medium transition" title="提取文字">OCR</button>
+      <button onclick="finishCapture('copy')" class="px-2.5 py-1 rounded-lg bg-blue-500 hover:bg-blue-600 text-white font-medium transition" title="完成并复制 (双击画面 / Enter)">完成</button>
+    </div>
+  </div>
+
+  <!-- ==================== OCR 弹窗 ==================== -->
+  <div id="ocrModal" class="hidden fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="w-full max-w-md rounded-xl acrylic p-4 shadow-2xl">
+      <div class="flex items-center justify-between mb-2">
+        <span class="text-xs font-semibold flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>离线 OCR 文字提取 (Windows.Media.Ocr)</span>
+        <button onclick="closeOcrModal()" class="text-zinc-400 hover:text-zinc-200 text-xs">✕</button>
+      </div>
+      <textarea id="ocrTextarea" rows="7" class="w-full rounded-lg bg-black/25 border border-white/10 p-2.5 text-xs font-mono outline-none selectable-text"></textarea>
+      <div class="mt-3 flex justify-end gap-2">
+        <button onclick="closeOcrModal()" class="px-3 py-1.5 rounded-lg text-xs hover:bg-zinc-500/15">关闭</button>
+        <button onclick="copyOcrText()" class="px-3 py-1.5 rounded-lg bg-blue-500 hover:bg-blue-600 text-white text-xs font-medium">复制全部文字</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 自定义快捷键弹窗 ==================== -->
+  <div id="shortcutModal" class="hidden fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="w-full max-w-md rounded-xl acrylic p-4 shadow-2xl">
+      <div class="flex items-center justify-between mb-3">
+        <div class="flex items-center gap-2">
+          <svg class="w-4 h-4 text-blue-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M7 16h10"/></svg>
+          <span class="text-xs font-semibold">自定义全局快捷键</span>
+        </div>
+        <button onclick="closeShortcutModal()" class="text-zinc-400 hover:text-zinc-200 text-xs px-1">✕</button>
+      </div>
+
+      <!-- 防冲突预设 -->
+      <div class="mb-3 flex items-center gap-1.5 flex-wrap text-[11px]">
+        <span class="text-zinc-400 mr-0.5">防冲突预设:</span>
+        <button onclick="applyShortcutPreset('default')" class="px-2 py-0.5 rounded-md bg-zinc-500/15 hover:bg-blue-500/20 hover:text-blue-400 transition">默认 Alt 系</button>
+        <button onclick="applyShortcutPreset('fn')" class="px-2 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-600 dark:text-emerald-300 transition">避让 QQ/微信 (F1–F4)</button>
+        <button onclick="applyShortcutPreset('ctrlShift')" class="px-2 py-0.5 rounded-md bg-zinc-500/15 hover:bg-blue-500/20 hover:text-blue-400 transition">Ctrl+Shift 系</button>
+      </div>
+
+      <div id="shortcutList" class="space-y-1.5"></div>
+
+      <div id="shortcutHint" class="mt-2.5 text-[11px] text-zinc-400 min-h-[16px]">
+        点击任意右侧键位框，直接按下新组合键即可修改（支持 F1–F12 或 Ctrl/Alt/Shift 组合）
+      </div>
+
+      <div class="mt-3 pt-2.5 border-t border-zinc-200/60 dark:border-white/[0.08] flex items-center justify-between">
+        <button onclick="resetDefaultShortcuts()" class="text-[11px] text-zinc-400 hover:text-rose-400 transition">恢复默认</button>
+        <button onclick="closeShortcutModal()" class="px-3.5 py-1.5 rounded-lg bg-blue-500 hover:bg-blue-600 text-white text-xs font-medium transition">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 轻量 Toast 容器 ==================== -->
+  <div id="toastContainer" class="fixed bottom-12 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2 pointer-events-none"></div>
+
+  <script>
+    // ==================== 全局状态 ====================
+    let vaultItems = [];
+    let isVaultOpen = false;
+    let isVaultPinned = false;
+    let isIncognito = false;
+    let starFilterOnly = false;
+    let quickFilter = 'all';
+    let searchQuery = '';
+    let multiSelectedIds = [];
+    let contextMenuItemId = null;
+    let devVersion = 'v1';
+
+    // 模拟系统剪贴板
+    let simClipboard = {
+      type: 'text',
+      text: '顺丰取件码：8-3-4029（南门丰巢柜）\nssh root@10.0.8.24 -p 2202',
+      image: null,
+      ocrBlocks: []
+    };
+
+    // 贴图控制器
+    let activePinController = null;
+
+    // 截屏状态
+    let captureActive = false;
+    let captureMode = 'standard'; // 'standard' | 'silentOcr'
+    let capturePhase = 'idle';    // 'idle' | 'selecting' | 'annotating'
+    let frozenCanvas = null;
+    let selRect = null;
+    let hoveredSnapRect = null;
+    let dragStart = null;
+    let currentTool = 'rect';
+    let annotations = [];
+    let activeAnnotation = null;
+    let stepCounter = 1;
+    let cleanShareEnabled = false;
+    let detectedSensitiveZones = [];
+    let editingItemId = null;
+
+    const captureOverlay = document.getElementById('captureOverlay');
+    const captureCanvas = document.getElementById('captureCanvas');
+    const captureCtx = captureCanvas.getContext('2d');
+    const captureToolbar = document.getElementById('captureToolbar');
+    const magnifier = document.getElementById('magnifier');
+    const magCanvas = document.getElementById('magCanvas');
+    const magCtx = magCanvas.getContext('2d');
+    const searchInput = document.getElementById('vaultSearchInput');
+
+    // ==================== 辅助提示 Toast ====================
+    function showToast(message, actionLabel = null, actionFn = null, duration = 2600) {
+      const box = document.getElementById('toastContainer');
+      const el = document.createElement('div');
+      el.className = 'pointer-events-auto acrylic px-3.5 py-2 rounded-full text-xs flex items-center gap-2.5 shadow-xl transition-all';
+      el.innerHTML = `<span>${escapeHtml(message)}</span>`;
+      if (actionLabel && actionFn) {
+        const btn = document.createElement('button');
+        btn.className = 'text-blue-400 hover:text-blue-300 font-semibold underline';
+        btn.textContent = actionLabel;
+        btn.onclick = () => { actionFn(); el.remove(); };
+        el.appendChild(btn);
+      }
+      box.appendChild(el);
+      setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 180); }, duration);
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+    }
+
+    function updateClipboardStatus() {
+      const el = document.getElementById('clipboardStatusText');
+      if (!el) return;
+      if (simClipboard.type === 'text') {
+        const firstLine = simClipboard.text.split('\n')[0];
+        el.textContent = `剪贴板文本：${firstLine}（按 ${formatShortcut(shortcuts.pinClip)} 钉便签）`;
+      } else {
+        el.textContent = `剪贴板图片已就绪（按 ${formatShortcut(shortcuts.pinClip)} 钉贴图）`;
+      }
+    }
+
+    function copyToSystemClipboard(text) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch (_) {}
+    }
+
+    function copyDemoText(text) {
+      simClipboard = { type: 'text', text, image: null, ocrBlocks: [] };
+      copyToSystemClipboard(text);
+      updateClipboardStatus();
+      showToast(`已复制文本，按 ${formatShortcut(shortcuts.pinClip)} 可直接钉成毛玻璃便签`, '立刻钉住', () => pinClipboard());
+    }
+
+    // ==================== 深浅色与版本切换 ====================
+    function toggleTheme() {
+      document.documentElement.classList.toggle('dark');
+      showToast(document.documentElement.classList.contains('dark') ? '已切换深色亚克力模式' : '已切换浅色亚克力模式');
+    }
+
+    function setDevVersion(ver) {
+      devVersion = ver;
+      const b1 = document.getElementById('btnVerV1');
+      const b2 = document.getElementById('btnVerV2');
+      const bal = document.getElementById('devBalance');
+      const ip = document.getElementById('devNodeIp');
+      const tag = document.getElementById('devVersionTag');
+      const tbody = document.getElementById('perfTableBody');
+
+      if (ver === 'v1') {
+        b1.className = 'px-2 py-0.5 rounded-md bg-blue-500 text-white font-medium transition';
+        b2.className = 'px-2 py-0.5 rounded-md bg-zinc-500/15 hover:bg-zinc-500/25 text-zinc-500 dark:text-zinc-300 font-medium transition';
+        bal.textContent = '¥128,450.00';
+        ip.textContent = '192.168.10.42';
+        tag.textContent = 'build-v1.0';
+        tbody.innerHTML = `
+          <tr><td class="py-1.5">/api/v2/capture</td><td class="py-1.5 text-emerald-500">11.4 ms</td><td class="py-1.5">99.98%</td></tr>
+          <tr><td class="py-1.5">/api/v2/ocr/local</td><td class="py-1.5 text-blue-400">42.8 ms</td><td class="py-1.5">99.92%</td></tr>
+          <tr><td class="py-1.5">/api/v2/vault/sync</td><td class="py-1.5 text-amber-400">18.2 ms</td><td class="py-1.5">99.85%</td></tr>`;
+      } else {
+        b2.className = 'px-2 py-0.5 rounded-md bg-blue-500 text-white font-medium transition';
+        b1.className = 'px-2 py-0.5 rounded-md bg-zinc-500/15 hover:bg-zinc-500/25 text-zinc-500 dark:text-zinc-300 font-medium transition';
+        bal.textContent = '¥134,920.50';
+        ip.textContent = '192.168.10.88';
+        tag.textContent = 'build-v2.1';
+        tbody.innerHTML = `
+          <tr><td class="py-1.5">/api/v2/capture</td><td class="py-1.5 text-emerald-500">8.2 ms</td><td class="py-1.5">99.99%</td></tr>
+          <tr><td class="py-1.5">/api/v2/ocr/local</td><td class="py-1.5 text-blue-400">29.5 ms</td><td class="py-1.5">99.96%</td></tr>
+          <tr><td class="py-1.5">/api/v2/vault/sync</td><td class="py-1.5 text-amber-400">14.0 ms</td><td class="py-1.5">99.91%</td></tr>`;
+      }
+      showToast(`调试台已切换至 ${ver.toUpperCase()}（可用桌面贴图按 D 键做像素级差值比对）`);
+    }
+
+    // ==================== 桌面快照渲染（零依赖绘制当前桌面） ====================
+    function captureSimulatedDesktop() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const off = document.createElement('canvas');
+      off.width = w;
+      off.height = h;
+      const ctx = off.getContext('2d');
+      const isDark = document.documentElement.classList.contains('dark');
+
+      // 1. 壁纸背景
+      const grad = ctx.createLinearGradient(0, 0, w, h);
+      if (isDark) {
+        grad.addColorStop(0, '#0b1020');
+        grad.addColorStop(0.5, '#111827');
+        grad.addColorStop(1, '#0f172a');
+      } else {
+        grad.addColorStop(0, '#e0f2fe');
+        grad.addColorStop(0.5, '#eef2ff');
+        grad.addColorStop(1, '#f1f5f9');
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+
+      // 2. 绘制微信窗口
+      drawWindowMirror(ctx, document.getElementById('wechatWindow'), isDark, 'wechat');
+
+      // 3. 绘制调试台窗口
+      drawWindowMirror(ctx, document.getElementById('devWindow'), isDark, 'dev');
+
+      return off;
+    }
+
+    function roundRectPath(ctx, x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+    }
+
+    function drawWindowMirror(ctx, el, isDark, kind) {
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      ctx.save();
+      roundRectPath(ctx, r.left, r.top, r.width, r.height, 16);
+      ctx.fillStyle = isDark ? (kind === 'wechat' ? '#19191b' : '#14161c') : '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.09)' : 'rgba(15,23,42,0.1)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.clip();
+
+      // 标题栏
+      ctx.fillStyle = isDark ? 'rgba(255,255,255,0.03)' : 'rgba(248,250,252,0.95)';
+      ctx.fillRect(r.left, r.top, r.width, 44);
+      ctx.fillStyle = isDark ? '#e4e4e7' : '#18181b';
+      ctx.font = '600 12px "Microsoft YaHei UI", sans-serif';
+      ctx.fillText(kind === 'wechat' ? '微信 · 产品研发群 (12)' : `接口与配置调试台 · Production (${devVersion.toUpperCase()})`, r.left + 18, r.top + 26);
+
+      if (kind === 'wechat') {
+        ctx.fillStyle = isDark ? '#27272a' : '#f4f4f5';
+        roundRectPath(ctx, r.left + 48, r.top + 60, r.width - 78, 52, 12);
+        ctx.fill();
+        ctx.fillStyle = isDark ? '#e4e4e7' : '#27272a';
+        ctx.font = '12px "Microsoft YaHei UI", sans-serif';
+        ctx.fillText('把刚才接口调试台的脱敏截图发群里一下', r.left + 60, r.top + 82);
+        ctx.fillText('顺便把性能表也贴出来。', r.left + 60, r.top + 100);
+
+        ctx.fillStyle = isDark ? '#27272a' : '#f4f4f5';
+        roundRectPath(ctx, r.left + 48, r.top + 126, r.width - 78, 62, 12);
+        ctx.fill();
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillText('顺丰取件码：8-3-4029（南门丰巢柜）', r.left + 60, r.top + 150);
+        ctx.fillStyle = isDark ? '#a1a1aa' : '#52525b';
+        ctx.font = '11px Consolas, monospace';
+        ctx.fillText('ssh root@10.0.8.24 -p 2202', r.left + 60, r.top + 172);
+      } else {
+        // 精确按 DOM 坐标绘制子块，保证吸附、脱敏、差值比对像素级对齐
+        const sc = document.getElementById('sensitiveCard').getBoundingClientRect();
+        ctx.fillStyle = isDark ? 'rgba(255,255,255,0.04)' : '#f4f4f5';
+        roundRectPath(ctx, sc.left, sc.top, sc.width, sc.height, 12);
+        ctx.fill();
+        ctx.fillStyle = isDark ? '#f4f4f5' : '#18181b';
+        ctx.font = '600 12px "Microsoft YaHei UI", sans-serif';
+        ctx.fillText('商户凭证与结算概览', sc.left + 16, sc.top + 24);
+
+        // 逐个绘制敏感元素
+        el.querySelectorAll('[data-sensitive]').forEach(node => {
+          const nr = node.getBoundingClientRect();
+          ctx.fillStyle = isDark ? '#34d399' : '#059669';
+          if (node.dataset.sensitive === 'API Key') ctx.fillStyle = '#fb7185';
+          if (node.dataset.sensitive === '手机号') ctx.fillStyle = '#60a5fa';
+          if (node.dataset.sensitive === '邮箱') ctx.fillStyle = '#a5b4fc';
+          if (node.dataset.sensitive === 'IP地址') ctx.fillStyle = '#fbbf24';
+          ctx.font = node.dataset.sensitive === '金额' ? '700 14px Consolas, monospace' : '11px Consolas, monospace';
+          ctx.fillText(node.textContent.trim(), nr.left, nr.top + nr.height - 3);
+        });
+
+        // 绘制 3x3 表格
+        const tb = document.getElementById('perfTableBox').getBoundingClientRect();
+        ctx.fillStyle = isDark ? 'rgba(255,255,255,0.04)' : '#f4f4f5';
+        roundRectPath(ctx, tb.left, tb.top, tb.width, tb.height, 12);
+        ctx.fill();
+        ctx.fillStyle = isDark ? '#f4f4f5' : '#18181b';
+        ctx.font = '600 12px "Microsoft YaHei UI", sans-serif';
+        ctx.fillText(`接口性能监控 (${devVersion.toUpperCase()})`, tb.left + 14, tb.top + 22);
+
+        const rows = document.querySelectorAll('#perfTableBox tr');
+        rows.forEach((tr, idx) => {
+          const cells = tr.querySelectorAll('th, td');
+          cells.forEach(cell => {
+            const cr = cell.getBoundingClientRect();
+            ctx.fillStyle = idx === 0 ? '#a1a1aa' : (isDark ? '#e4e4e7' : '#27272a');
+            ctx.font = '11px Consolas, monospace';
+            ctx.fillText(cell.textContent.trim(), cr.left, cr.top + 14);
+          });
+        });
+
+        // 绘制报错日志
+        const lg = document.getElementById('errorLogBox').getBoundingClientRect();
+        ctx.fillStyle = '#18181b';
+        roundRectPath(ctx, lg.left, lg.top, lg.width, lg.height, 12);
+        ctx.fill();
+        ctx.fillStyle = '#fb7185';
+        ctx.font = '11px Consolas, monospace';
+        ctx.fillText('[ERROR 14:22:08] HTTP 403 Forbidden - Token expired on gateway-02', lg.left + 12, lg.top + 22);
+        ctx.fillStyle = '#a1a1aa';
+        ctx.fillText('at SnapVault.Capture.DxgiCapturer.AcquireNextFrame() line 142', lg.left + 12, lg.top + 40);
+      }
+
+      ctx.restore();
+    }
+
+    // ==================== 截屏流程（智能吸附 + 标注 + 脱敏 + 聚光灯 + 装裱） ====================
+    function startCapture(mode = 'standard', editItem = null) {
+      closeContextMenu();
+      closeTrayMenu();
+      captureMode = mode;
+      editingItemId = editItem ? editItem.id : null;
+      captureActive = true;
+      capturePhase = editItem ? 'annotating' : 'idle';
+      annotations = editItem ? JSON.parse(JSON.stringify(editItem.annotations || [])) : [];
+      stepCounter = annotations.filter(a => a.type === 'step').length + 1;
+      cleanShareEnabled = false;
+      updateCleanShareBtn();
+
+      captureCanvas.width = window.innerWidth;
+      captureCanvas.height = window.innerHeight;
+      frozenCanvas = captureSimulatedDesktop();
+
+      // 采集当前页面上的敏感元素坐标（用于一键脱敏）
+      detectedSensitiveZones = Array.from(document.querySelectorAll('[data-sensitive]')).map(el => {
+        const r = el.getBoundingClientRect();
+        return { x: r.left - 4, y: r.top - 2, w: r.width + 8, h: r.height + 4, label: el.dataset.sensitive };
+      });
+
+      if (editItem) {
+        const w = Math.min(540, window.innerWidth - 80);
+        const h = Math.min(340, window.innerHeight - 160);
+        selRect = { x: (window.innerWidth - w) / 2, y: (window.innerHeight - h) / 2, w, h };
+        // 把原图画到 frozenCanvas 对应选区中用于二次编辑
+        const img = new Image();
+        img.onload = () => {
+          frozenCanvas.getContext('2d').drawImage(img, selRect.x, selRect.y, selRect.w, selRect.h);
+          renderCaptureFrame();
+          positionToolbar();
+        };
+        img.src = editItem.rawDataUrl || editItem.dataUrl;
+      } else {
+        selRect = null;
+        hoveredSnapRect = null;
+        captureToolbar.classList.add('hidden');
+      }
+
+      document.getElementById('captureBannerText').textContent =
+        mode === 'silentOcr'
+          ? '无图秒提字模式：单击表格或文字区域直接提取，不存废图 · 右键退出'
+          : (isIncognito
+              ? '无痕截图模式（不落盘）：悬停吸附单击即选 · 双击复制 · 右键撤销/退出'
+              : '悬停自动吸附，单击即选 · 双击画面复制 · 右键撤销/退出');
+
+      captureOverlay.classList.remove('hidden');
+      setTool('rect');
+      renderCaptureFrame();
+    }
+
+    function cancelCapture() {
+      captureActive = false;
+      capturePhase = 'idle';
+      selRect = null;
+      editingItemId = null;
+      captureOverlay.classList.add('hidden');
+      captureToolbar.classList.add('hidden');
+      magnifier.classList.add('hidden');
+    }
+
+    function findSnapTargetAt(x, y) {
+      const targets = Array.from(document.querySelectorAll('[data-snap-target="true"]'));
+      let best = null;
+      let bestArea = Infinity;
+      for (const el of targets) {
+        const r = el.getBoundingClientRect();
+        if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+          const area = r.width * r.height;
+          if (area < bestArea) {
+            bestArea = area;
+            best = {
+              x: r.left, y: r.top, w: r.width, h: r.height,
+              label: el.dataset.snapLabel || '窗口区域',
+              source: el.dataset.snapSource || 'Desktop',
+              isTable: el.dataset.isTable === 'true'
+            };
+          }
+        }
+      }
+      return best;
+    }
+
+    function updateMagnifier(x, y) {
+      if (!captureActive || capturePhase === 'annotating' || !frozenCanvas) {
+        magnifier.classList.add('hidden');
+        return;
+      }
+      magnifier.classList.remove('hidden');
+      const offsetX = (x + 165 > window.innerWidth) ? -152 : 18;
+      const offsetY = (y + 135 > window.innerHeight) ? -122 : 18;
+      magnifier.style.left = `${x + offsetX}px`;
+      magnifier.style.top = `${y + offsetY}px`;
+
+      magCtx.imageSmoothingEnabled = false;
+      magCtx.clearRect(0, 0, 124, 84);
+      magCtx.drawImage(frozenCanvas, x - 15, y - 10, 31, 21, 0, 0, 124, 84);
+
+      const px = frozenCanvas.getContext('2d').getImageData(Math.max(0, Math.min(frozenCanvas.width - 1, Math.floor(x))), Math.max(0, Math.min(frozenCanvas.height - 1, Math.floor(y))), 1, 1).data;
+      const hex = '#' + [px[0], px[1], px[2]].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+      document.getElementById('magCoords').textContent = `${Math.round(x)}, ${Math.round(y)}`;
+      document.getElementById('magHex').textContent = hex;
+    }
+
+    function renderCaptureFrame() {
+      if (!captureActive || !frozenCanvas) return;
+      const w = captureCanvas.width;
+      const h = captureCanvas.height;
+      captureCtx.clearRect(0, 0, w, h);
+      captureCtx.drawImage(frozenCanvas, 0, 0);
+
+      // 全局暗色遮罩
+      captureCtx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+      captureCtx.fillRect(0, 0, w, h);
+
+      const activeRect = selRect || hoveredSnapRect;
+      if (activeRect && activeRect.w > 4 && activeRect.h > 4) {
+        // 挖空选区显示原图
+        captureCtx.save();
+        captureCtx.beginPath();
+        captureCtx.rect(activeRect.x, activeRect.y, activeRect.w, activeRect.h);
+        captureCtx.clip();
+        captureCtx.drawImage(frozenCanvas, 0, 0);
+
+        // 如果存在聚光灯标注，把聚光灯以外压暗 58%
+        const spotlights = annotations.filter(a => a.type === 'spotlight');
+        if (activeAnnotation && activeAnnotation.type === 'spotlight') spotlights.push(activeAnnotation);
+        if (spotlights.length > 0) {
+          captureCtx.save();
+          captureCtx.fillStyle = 'rgba(0, 0, 0, 0.58)';
+          captureCtx.beginPath();
+          captureCtx.rect(activeRect.x, activeRect.y, activeRect.w, activeRect.h);
+          spotlights.forEach(sp => {
+            const rx = Math.min(sp.x1, sp.x2), ry = Math.min(sp.y1, sp.y2);
+            const rw = Math.abs(sp.x2 - sp.x1), rh = Math.abs(sp.y2 - sp.y1);
+            captureCtx.rect(rx + rw, ry, -rw, rh);
+          });
+          captureCtx.fill('evenodd');
+          captureCtx.restore();
+        }
+
+        // 绘制所有矢量标注
+        drawAnnotations(captureCtx, annotations, activeRect);
+        if (activeAnnotation) drawAnnotations(captureCtx, [activeAnnotation], activeRect);
+        captureCtx.restore();
+
+        // 选区边框
+        captureCtx.save();
+        if (isIncognito) {
+          captureCtx.strokeStyle = '#c084fc';
+          captureCtx.setLineDash([6, 4]);
+        } else if (captureMode === 'silentOcr') {
+          captureCtx.strokeStyle = '#10b981';
+        } else {
+          captureCtx.strokeStyle = '#3b82f6';
+        }
+        captureCtx.lineWidth = 2;
+        captureCtx.strokeRect(activeRect.x, activeRect.y, activeRect.w, activeRect.h);
+        captureCtx.restore();
+
+        // 尺寸/吸附标签
+        const label = selRect
+          ? `${Math.round(activeRect.w)} × ${Math.round(activeRect.h)}`
+          : `单击选中 · ${activeRect.label}`;
+        captureCtx.save();
+        captureCtx.font = '11px "Microsoft YaHei UI", sans-serif';
+        const tw = captureCtx.measureText(label).width + 14;
+        const ty = Math.max(8, activeRect.y - 26);
+        captureCtx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+        roundRectPath(captureCtx, activeRect.x, ty, tw, 20, 6);
+        captureCtx.fill();
+        captureCtx.fillStyle = '#f8fafc';
+        captureCtx.fillText(label, activeRect.x + 7, ty + 14);
+        captureCtx.restore();
+      }
+    }
+
+    function drawAnnotations(ctx, list, clipRect) {
+      for (const a of list) {
+        if (a.type === 'rect') {
+          ctx.strokeStyle = '#ef4444';
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(Math.min(a.x1, a.x2), Math.min(a.y1, a.y2), Math.abs(a.x2 - a.x1), Math.abs(a.y2 - a.y1));
+        } else if (a.type === 'arrow') {
+          drawArrow(ctx, a.x1, a.y1, a.x2, a.y2, '#ef4444');
+        } else if (a.type === 'mosaic') {
+          const rx = Math.min(a.x1, a.x2), ry = Math.min(a.y1, a.y2);
+          const rw = Math.abs(a.x2 - a.x1), rh = Math.abs(a.y2 - a.y1);
+          const block = 8;
+          for (let y = ry; y < ry + rh; y += block) {
+            for (let x = rx; x < rx + rw; x += block) {
+              ctx.fillStyle = ((Math.floor(x / block) + Math.floor(y / block)) % 2 === 0) ? 'rgba(148,163,184,0.82)' : 'rgba(71,85,105,0.85)';
+              ctx.fillRect(x, y, Math.min(block, rx + rw - x), Math.min(block, ry + rh - y));
+            }
+          }
+        } else if (a.type === 'step') {
+          ctx.beginPath();
+          ctx.arc(a.x1, a.y1, 13, 0, Math.PI * 2);
+          ctx.fillStyle = '#ef4444';
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 12px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(String(a.num), a.x1, a.y1 + 0.5);
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'alphabetic';
+        } else if (a.type === 'spotlight') {
+          const rx = Math.min(a.x1, a.x2), ry = Math.min(a.y1, a.y2);
+          const rw = Math.abs(a.x2 - a.x1), rh = Math.abs(a.y2 - a.y1);
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(rx, ry, rw, rh);
+        } else if (a.type === 'redact' && a.active !== false) {
+          ctx.save();
+          roundRectPath(ctx, a.x, a.y, a.w, a.h, 4);
+          ctx.clip();
+          const block = 5;
+          for (let py = a.y; py < a.y + a.h; py += block) {
+            for (let px = a.x; px < a.x + a.w; px += block) {
+              ctx.fillStyle = ((Math.floor(px / block) + Math.floor(py / block)) % 2 === 0) ? '#334155' : '#475569';
+              ctx.fillRect(px, py, block, block);
+            }
+          }
+          ctx.restore();
+        }
+      }
+    }
+
+    function drawArrow(ctx, x1, y1, x2, y2, color) {
+      const head = 12;
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(x2 - head * Math.cos(angle - Math.PI / 6), y2 - head * Math.sin(angle - Math.PI / 6));
+      ctx.lineTo(x2 - head * Math.cos(angle + Math.PI / 6), y2 - head * Math.sin(angle + Math.PI / 6));
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function positionToolbar() {
+      if (!selRect) return;
+      captureToolbar.classList.remove('hidden');
+      const tw = captureToolbar.offsetWidth || 380;
+      const left = Math.max(12, Math.min(window.innerWidth - tw - 12, selRect.x + selRect.w - tw));
+      const top = (selRect.y + selRect.h + 52 < window.innerHeight) ? selRect.y + selRect.h + 10 : Math.max(12, selRect.y - 46);
+      captureToolbar.style.left = `${left}px`;
+      captureToolbar.style.top = `${top}px`;
+
+      // 检测选区内是否有敏感信息，有则点亮琥珀色提示点
+      const hasSensitive = detectedSensitiveZones.some(z => rectIntersects(selRect, z));
+      document.getElementById('redactDot').classList.toggle('hidden', !hasSensitive);
+    }
+
+    function rectIntersects(a, b) {
+      return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+    }
+
+    function setTool(tool) {
+      currentTool = tool;
+      document.querySelectorAll('.tool-btn').forEach(btn => {
+        const active = btn.dataset.tool === tool;
+        btn.classList.toggle('bg-blue-500/25', active);
+        btn.classList.toggle('text-blue-400', active);
+      });
+    }
+
+    function triggerAutoRedact() {
+      if (!selRect) return;
+      const matches = detectedSensitiveZones.filter(z => rectIntersects(selRect, z));
+      if (!matches.length) {
+        showToast('当前选区内未检测到敏感字段（试试框选右侧调试台的商户凭证卡片）');
+        return;
+      }
+      // 避免重复添加
+      annotations = annotations.filter(a => a.type !== 'redact');
+      matches.forEach(m => annotations.push({ type: 'redact', ...m, active: true }));
+      renderCaptureFrame();
+      showToast(`已自动脱敏 ${matches.length} 处敏感信息（点击任意遮罩块可单独取消）`);
+    }
+
+    function toggleCleanShareMode() {
+      cleanShareEnabled = !cleanShareEnabled;
+      updateCleanShareBtn();
+      showToast(cleanShareEnabled ? '✨ 已开启极简装裱：导出时自动加圆角、阴影与留白底板' : '已关闭极简装裱');
+    }
+
+    function updateCleanShareBtn() {
+      const btn = document.getElementById('btnCleanShare');
+      if (!btn) return;
+      btn.classList.toggle('bg-indigo-500/30', cleanShareEnabled);
+      btn.classList.toggle('text-indigo-300', cleanShareEnabled);
+    }
+
+    function undoAnnotation() {
+      if (annotations.length > 0) {
+        annotations.pop();
+        renderCaptureFrame();
+      }
+    }
+
+    // 截屏鼠标事件
+    captureCanvas.addEventListener('mousedown', (e) => {
+      if (e.button === 2) {
+        if (capturePhase === 'annotating' && annotations.length > 0) {
+          undoAnnotation();
+        } else {
+          cancelCapture();
+        }
+        return;
+      }
+      if (e.button !== 0) return;
+
+      const x = e.clientX, y = e.clientY;
+
+      if (capturePhase === 'idle') {
+        dragStart = { x, y };
+        capturePhase = 'selecting';
+        selRect = { x, y, w: 0, h: 0 };
+      } else if (capturePhase === 'annotating' && selRect) {
+        // 点击已脱敏块可单独开关
+        const hitRedact = annotations.find(a => a.type === 'redact' && x >= a.x && x <= a.x + a.w && y >= a.y && y <= a.y + a.h);
+        if (hitRedact) {
+          hitRedact.active = !hitRedact.active;
+          renderCaptureFrame();
+          return;
+        }
+        if (currentTool === 'step') {
+          annotations.push({ type: 'step', x1: x, y1: y, num: stepCounter++ });
+          renderCaptureFrame();
+        } else {
+          activeAnnotation = { type: currentTool, x1: x, y1: y, x2: x, y2: y };
+        }
+      }
+    });
+
+    captureCanvas.addEventListener('mousemove', (e) => {
+      if (!captureActive) return;
+      const x = e.clientX, y = e.clientY;
+      updateMagnifier(x, y);
+
+      if (capturePhase === 'idle') {
+        hoveredSnapRect = findSnapTargetAt(x, y);
+        renderCaptureFrame();
+      } else if (capturePhase === 'selecting' && dragStart) {
+        selRect = {
+          x: Math.min(dragStart.x, x),
+          y: Math.min(dragStart.y, y),
+          w: Math.abs(x - dragStart.x),
+          h: Math.abs(y - dragStart.y)
+        };
+        renderCaptureFrame();
+      } else if (capturePhase === 'annotating' && activeAnnotation) {
+        activeAnnotation.x2 = x;
+        activeAnnotation.y2 = y;
+        renderCaptureFrame();
+      }
+    });
+
+    captureCanvas.addEventListener('mouseup', (e) => {
+      if (!captureActive || e.button !== 0) return;
+
+      if (capturePhase === 'selecting') {
+        // 如果只是单击（拖动距离 < 8px），直接采纳智能吸附区域
+        if (selRect.w < 8 && selRect.h < 8) {
+          const snap = findSnapTargetAt(e.clientX, e.clientY);
+          if (snap) {
+            selRect = snap;
+          } else {
+            capturePhase = 'idle';
+            selRect = null;
+            renderCaptureFrame();
+            return;
+          }
+        }
+        magnifier.classList.add('hidden');
+
+        if (captureMode === 'silentOcr') {
+          performSilentOcr(selRect);
+          cancelCapture();
+          return;
+        }
+
+        capturePhase = 'annotating';
+        renderCaptureFrame();
+        positionToolbar();
+      } else if (capturePhase === 'annotating' && activeAnnotation) {
+        if (Math.hypot(activeAnnotation.x2 - activeAnnotation.x1, activeAnnotation.y2 - activeAnnotation.y1) > 4) {
+          annotations.push(activeAnnotation);
+        }
+        activeAnnotation = null;
+        renderCaptureFrame();
+      }
+    });
+
+    captureCanvas.addEventListener('dblclick', () => {
+      if (captureActive && capturePhase === 'annotating') {
+        finishCapture('copy');
+      }
+    });
+
+    captureCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // ==================== 离线 OCR 与无图秒提字 ====================
+    function extractRegionOcr(rect) {
+      const tb = document.getElementById('perfTableBox').getBoundingClientRect();
+      const sc = document.getElementById('sensitiveCard').getBoundingClientRect();
+      const lg = document.getElementById('errorLogBox').getBoundingClientRect();
+      const wc = document.getElementById('wechatWindow').getBoundingClientRect();
+
+      let lines = [];
+      let isTable = false;
+      let blocks = [];
+
+      if (rectIntersects(rect, tb)) {
+        isTable = true;
+        const rows = Array.from(document.querySelectorAll('#perfTableBox tr')).map(tr =>
+          Array.from(tr.querySelectorAll('th, td')).map(c => c.textContent.trim()).join('\t')
+        );
+        lines.push(...rows);
+        blocks.push({ text: '/api/v2/capture  11.4 ms  99.98%', rx: 0.06, ry: 0.42, rw: 0.88, rh: 0.14 });
+        blocks.push({ text: '/api/v2/ocr/local  42.8 ms  99.92%', rx: 0.06, ry: 0.62, rw: 0.88, rh: 0.14 });
+      }
+      if (rectIntersects(rect, sc)) {
+        lines.push(`商户余额 ${document.getElementById('devBalance').textContent} | API_KEY: sk-live-9f8a7c2e41b0 | MOBILE: 138-8899-6621 | NODE_IP: ${document.getElementById('devNodeIp').textContent}`);
+        blocks.push({ text: `NODE_IP: ${document.getElementById('devNodeIp').textContent}`, rx: 0.52, ry: 0.72, rw: 0.42, rh: 0.16 });
+      }
+      if (rectIntersects(rect, lg)) {
+        lines.push('[ERROR 14:22:08] HTTP 403 Forbidden - Token expired on gateway-02');
+        blocks.push({ text: 'HTTP 403 Forbidden - Token expired', rx: 0.05, ry: 0.2, rw: 0.9, rh: 0.3 });
+      }
+      if (rectIntersects(rect, wc) && lines.length === 0) {
+        lines.push('顺丰取件码：8-3-4029（南门丰巢柜）\nssh root@10.0.8.24 -p 2202');
+        blocks.push({ text: '顺丰取件码：8-3-4029', rx: 0.12, ry: 0.46, rw: 0.75, rh: 0.14 });
+      }
+      if (lines.length === 0) {
+        lines.push('SnapVault 桌面区域截图内容');
+      }
+      return { text: lines.join('\n'), isTable, blocks };
+    }
+
+    function performSilentOcr(rect) {
+      const res = extractRegionOcr(rect);
+      simClipboard = { type: 'text', text: res.text, image: null, ocrBlocks: [] };
+      copyToSystemClipboard(res.text);
+      updateClipboardStatus();
+      const label = res.isTable ? `已提取 3×3 表格 (TSV 可直接粘进 Excel)` : `已秒提 ${res.text.length} 字进剪贴板（不存废图）`;
+      showToast(label, `钉为便签 (${formatShortcut(shortcuts.pinClip)})`, () => pinClipboard(), 4000);
+    }
+
+    // ==================== 导出与极简装裱合成 ====================
+    function renderSelectionToDataUrl(rect, includeAnnotations, applyCleanShare) {
+      const rw = Math.max(10, Math.round(rect.w));
+      const rh = Math.max(10, Math.round(rect.h));
+
+      const raw = document.createElement('canvas');
+      raw.width = rw;
+      raw.height = rh;
+      const rctx = raw.getContext('2d');
+      rctx.drawImage(frozenCanvas, rect.x, rect.y, rw, rh, 0, 0, rw, rh);
+
+      if (includeAnnotations) {
+        rctx.save();
+        rctx.translate(-rect.x, -rect.y);
+        const spotlights = annotations.filter(a => a.type === 'spotlight');
+        if (spotlights.length > 0) {
+          rctx.fillStyle = 'rgba(0,0,0,0.58)';
+          rctx.beginPath();
+          rctx.rect(rect.x, rect.y, rw, rh);
+          spotlights.forEach(sp => {
+            const x = Math.min(sp.x1, sp.x2), y = Math.min(sp.y1, sp.y2);
+            const w = Math.abs(sp.x2 - sp.x1), h = Math.abs(sp.y2 - sp.y1);
+            rctx.rect(x + w, y, -w, h);
+          });
+          rctx.fill('evenodd');
+        }
+        drawAnnotations(rctx, annotations, rect);
+        rctx.restore();
+      }
+
+      if (!applyCleanShare) return raw.toDataURL('image/png');
+      return wrapCleanShareCanvas(raw).toDataURL('image/png');
+    }
+
+    function wrapCleanShareCanvas(sourceCanvas) {
+      const pad = 28;
+      const out = document.createElement('canvas');
+      out.width = sourceCanvas.width + pad * 2;
+      out.height = sourceCanvas.height + pad * 2;
+      const ctx = out.getContext('2d');
+
+      const grad = ctx.createLinearGradient(0, 0, out.width, out.height);
+      grad.addColorStop(0, '#1e293b');
+      grad.addColorStop(0.5, '#312e81');
+      grad.addColorStop(1, '#0f172a');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, out.width, out.height);
+
+      ctx.save();
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+      ctx.shadowBlur = 24;
+      ctx.shadowOffsetY = 10;
+      roundRectPath(ctx, pad, pad, sourceCanvas.width, sourceCanvas.height, 14);
+      ctx.fillStyle = '#000';
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      roundRectPath(ctx, pad, pad, sourceCanvas.width, sourceCanvas.height, 14);
+      ctx.clip();
+      ctx.drawImage(sourceCanvas, pad, pad);
+      ctx.restore();
+      return out;
+    }
+
+    function finishCapture(action) {
+      if (!selRect) return;
+      const rawDataUrl = renderSelectionToDataUrl(selRect, false, false);
+      const finalDataUrl = renderSelectionToDataUrl(selRect, true, cleanShareEnabled);
+      const ocr = extractRegionOcr(selRect);
+      const sourceApp = selRect.source || 'Desktop';
+
+      simClipboard = { type: 'image', text: ocr.text, image: finalDataUrl, ocrBlocks: ocr.blocks };
+      updateClipboardStatus();
+
+      if (!isIncognito) {
+        if (editingItemId) {
+          const item = vaultItems.find(i => i.id === editingItemId);
+          if (item) {
+            item.dataUrl = finalDataUrl;
+            item.annotations = JSON.parse(JSON.stringify(annotations));
+            item.timeLabel = '刚刚编辑';
+          }
+        } else {
+          vaultItems.unshift({
+            id: 'sv_' + Date.now(),
+            dataUrl: finalDataUrl,
+            rawDataUrl,
+            source: sourceApp,
+            timeLabel: '刚刚',
+            starred: false,
+            ocrText: ocr.text,
+            ocrBlocks: ocr.blocks,
+            annotations: JSON.parse(JSON.stringify(annotations)),
+            w: Math.round(selRect.w),
+            h: Math.round(selRect.h)
+          });
+        }
+        renderVault();
+      }
+
+      const rectCopy = { ...selRect };
+      cancelCapture();
+
+      if (action === 'pin') {
+        pinImageToDesktop(finalDataUrl, rectCopy.x, rectCopy.y, rectCopy.w, rectCopy.h, ocr.blocks);
+        showToast('已钉在桌面（滚轮缩放 · 划词复制 · 按 D 切换差值比对）');
+      } else if (action === 'ocr') {
+        openOcrModal(ocr.text);
+      } else {
+        showToast(isIncognito ? '已复制到剪贴板（无痕模式未落盘）' : (cleanShareEnabled ? '✨ 极简装裱图已复制并入库' : '已复制到剪贴板并存入临时存放库'));
+      }
+    }
+
+    // ==================== 桌面贴图（防拖动粘连 + 划词 + Diff Pin 差值/拉帘比对） ====================
+    function pinImageToDesktop(dataUrl, x = 140, y = 110, w = 360, h = 230, ocrBlocks = []) {
+      const pin = document.createElement('div');
+      pin.className = 'pin-window active-pin overflow-hidden group';
+      pin.style.left = `${Math.max(20, Math.min(window.innerWidth - 200, x))}px`;
+      pin.style.top = `${Math.max(54, Math.min(window.innerHeight - 160, y))}px`;
+      pin.style.width = `${Math.max(180, Math.min(620, w))}px`;
+
+      let diffMode = 0; // 0: normal, 1: difference, 2: curtain
+      let textSelectOn = true;
+      let scale = 1;
+      let curtainPct = 50;
+
+      pin.innerHTML = `
+        <div class="relative w-full h-full select-none">
+          <img src="${dataUrl}" class="pin-img block w-full h-auto pointer-events-none" draggable="false" />
+          <div class="pin-ocr-layer absolute inset-0"></div>
+          <div class="pin-curtain-handle hidden absolute top-0 bottom-0 w-0.5 bg-blue-400 cursor-ew-resize z-20" style="left:50%">
+            <div class="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 rounded-full bg-blue-500 text-white text-[10px] flex items-center justify-center shadow">⇄</div>
+          </div>
+          <div class="pin-hud opacity-0 group-hover:opacity-100 transition absolute top-1.5 left-1.5 right-1.5 flex items-center justify-between gap-1 pointer-events-none z-30">
+            <div class="pointer-events-auto flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/70 text-[10px] text-white backdrop-blur-sm">
+              <button class="btn-diff hover:text-amber-300 px-1" title="按 D 切换差值/拉帘比对">普通(D)</button>
+              <span class="opacity-30">|</span>
+              <button class="btn-ocr text-emerald-300 px-1" title="按 T 开关划词复制">划词:开</button>
+            </div>
+            <button class="btn-close pointer-events-auto w-5 h-5 rounded-md bg-black/70 hover:bg-rose-500 text-white text-[10px] flex items-center justify-center">✕</button>
+          </div>
+          <button class="pin-copy-sel hidden absolute bottom-2 left-1/2 -translate-x-1/2 z-30 px-2.5 py-1 rounded-full bg-blue-500 hover:bg-blue-600 text-white text-[10px] shadow-lg">复制选中文字</button>
+        </div>
+      `;
+
+      document.body.appendChild(pin);
+
+      const imgEl = pin.querySelector('.pin-img');
+      const ocrLayer = pin.querySelector('.pin-ocr-layer');
+      const curtainHandle = pin.querySelector('.pin-curtain-handle');
+      const btnDiff = pin.querySelector('.btn-diff');
+      const btnOcr = pin.querySelector('.btn-ocr');
+      const btnClose = pin.querySelector('.btn-close');
+      const btnCopySel = pin.querySelector('.pin-copy-sel');
+
+      // 填充透明划词层
+      (ocrBlocks || []).forEach(b => {
+        const span = document.createElement('span');
+        span.className = 'pin-ocr-span';
+        span.textContent = b.text;
+        span.style.left = `${b.rx * 100}%`;
+        span.style.top = `${b.ry * 100}%`;
+        span.style.width = `${b.rw * 100}%`;
+        span.style.height = `${b.rh * 100}%`;
+        ocrLayer.appendChild(span);
+      });
+
+      const controller = {
+        cycleMode() {
+          diffMode = (diffMode + 1) % 3;
+          pin.classList.toggle('pin-diff-mode', diffMode === 1);
+          curtainHandle.classList.toggle('hidden', diffMode !== 2);
+          imgEl.style.clipPath = diffMode === 2 ? `inset(0 ${100 - curtainPct}% 0 0)` : '';
+          btnDiff.textContent = diffMode === 0 ? '普通(D)' : (diffMode === 1 ? '差值比对' : '拉帘比对');
+          showToast(diffMode === 0 ? '已恢复普通贴图' : (diffMode === 1 ? '差值比对模式：完全一致处变黑，改动高亮发白' : '拉帘比对模式：左右拖动蓝线对比差异'));
+        },
+        toggleTextSelect() {
+          textSelectOn = !textSelectOn;
+          ocrLayer.classList.toggle('pointer-events-none', !textSelectOn);
+          btnOcr.textContent = textSelectOn ? '划词:开' : '划词:关';
+          btnOcr.classList.toggle('text-emerald-300', textSelectOn);
+          btnOcr.classList.toggle('text-zinc-400', !textSelectOn);
+        }
+      };
+
+      const setActive = () => {
+        document.querySelectorAll('.pin-window').forEach(p => p.classList.remove('active-pin'));
+        pin.classList.add('active-pin');
+        activePinController = controller;
+      };
+      setActive();
+
+      btnDiff.onclick = (e) => { e.stopPropagation(); controller.cycleMode(); };
+      btnOcr.onclick = (e) => { e.stopPropagation(); controller.toggleTextSelect(); };
+
+      // 划词复制浮标（不阻断 mouseup 冒泡，防止拖动粘连）
+      ocrLayer.addEventListener('mouseup', () => {
+        const sel = window.getSelection()?.toString().trim();
+        if (sel) {
+          btnCopySel.classList.remove('hidden');
+          btnCopySel.onclick = (ev) => {
+            ev.stopPropagation();
+            copyToSystemClipboard(sel);
+            showToast(`已复制贴图内文字：${sel.slice(0, 24)}`);
+            btnCopySel.classList.add('hidden');
+            window.getSelection()?.removeAllRanges();
+          };
+        } else {
+          btnCopySel.classList.add('hidden');
+        }
+      });
+
+      // 安全拖动（含 e.buttons & 1 与 blur 兜底）
+      let dragging = false, startX = 0, startY = 0, origL = 0, origT = 0;
+      let draggingCurtain = false;
+
+      pin.addEventListener('mousedown', (e) => {
+        setActive();
+        if (e.button !== 0) return;
+        if (e.target.closest('button') || e.target.closest('.pin-ocr-span') || e.target.closest('.pin-curtain-handle')) return;
+        dragging = true;
+        startX = e.clientX; startY = e.clientY;
+        origL = parseFloat(pin.style.left); origT = parseFloat(pin.style.top);
+      });
+
+      curtainHandle.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        draggingCurtain = true;
+      });
+
+      const onMove = (e) => {
+        if (!(e.buttons & 1)) { dragging = false; draggingCurtain = false; return; }
+        if (dragging) {
+          pin.style.left = `${origL + (e.clientX - startX)}px`;
+          pin.style.top = `${origT + (e.clientY - startY)}px`;
+        } else if (draggingCurtain) {
+          const r = pin.getBoundingClientRect();
+          curtainPct = Math.max(5, Math.min(95, ((e.clientX - r.left) / r.width) * 100));
+          curtainHandle.style.left = `${curtainPct}%`;
+          imgEl.style.clipPath = `inset(0 ${100 - curtainPct}% 0 0)`;
+        }
+      };
+      const onUp = () => { dragging = false; draggingCurtain = false; };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onUp);
+
+      // 滚轮缩放
+      pin.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        scale = Math.max(0.4, Math.min(2.2, scale + (e.deltaY < 0 ? 0.08 : -0.08)));
+        pin.style.width = `${Math.round(Math.max(180, Math.min(620, w)) * scale)}px`;
+      }, { passive: false });
+
+      const cleanup = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('blur', onUp);
+        if (activePinController === controller) activePinController = null;
+        pin.remove();
+      };
+      btnClose.onclick = (e) => { e.stopPropagation(); cleanup(); };
+      pin.addEventListener('dblclick', (e) => {
+        if (!e.target.closest('.pin-ocr-span')) cleanup();
+      });
+    }
+
+    // ==================== 万物皆可钉（Alt+P：图变贴图、字变毛玻璃便签） ====================
+    function pinClipboard() {
+      if (simClipboard.type === 'image' && simClipboard.image) {
+        pinImageToDesktop(simClipboard.image, 160, 120, 360, 220, simClipboard.ocrBlocks || []);
+        showToast('已将剪贴板图片钉在桌面');
+      } else {
+        pinTextNoteToDesktop(simClipboard.text || '空便签');
+      }
+    }
+
+    function pinTextNoteToDesktop(text) {
+      const note = document.createElement('div');
+      note.className = 'pin-window acrylic rounded-xl w-[260px] overflow-hidden';
+      note.style.left = `${120 + Math.floor(Math.random() * 60)}px`;
+      note.style.top = `${110 + Math.floor(Math.random() * 50)}px`;
+
+      let fontSize = 12;
+      note.innerHTML = `
+        <div class="note-header h-7 px-2.5 border-b border-white/10 flex items-center justify-between cursor-move bg-white/[0.04]">
+          <div class="flex items-center gap-1.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-amber-400 cursor-pointer" data-tint="rgba(245,158,11,0.14)"></span>
+            <span class="w-2.5 h-2.5 rounded-full bg-blue-400 cursor-pointer" data-tint="rgba(59,130,246,0.14)"></span>
+            <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 cursor-pointer" data-tint="rgba(16,185,129,0.14)"></span>
+            <span class="text-[10px] text-zinc-400 ml-1">毛玻璃便签</span>
+          </div>
+          <button class="note-close text-[10px] text-zinc-400 hover:text-rose-400">✕</button>
+        </div>
+        <div class="note-body p-3 font-mono leading-relaxed whitespace-pre-wrap selectable-text" style="font-size:12px">${escapeHtml(text)}</div>
+      `;
+      document.body.appendChild(note);
+
+      const header = note.querySelector('.note-header');
+      const body = note.querySelector('.note-body');
+
+      note.querySelectorAll('[data-tint]').forEach(dot => {
+        dot.onclick = (e) => { e.stopPropagation(); body.style.background = dot.dataset.tint; };
+      });
+
+      let dragging = false, sx = 0, sy = 0, ol = 0, ot = 0;
+      header.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || e.target.closest('button') || e.target.dataset.tint) return;
+        dragging = true; sx = e.clientX; sy = e.clientY;
+        ol = parseFloat(note.style.left); ot = parseFloat(note.style.top);
+      });
+      const onMove = (e) => {
+        if (!(e.buttons & 1)) { dragging = false; return; }
+        if (!dragging) return;
+        note.style.left = `${ol + (e.clientX - sx)}px`;
+        note.style.top = `${ot + (e.clientY - sy)}px`;
+      };
+      const onUp = () => { dragging = false; };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onUp);
+
+      note.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        fontSize = Math.max(10, Math.min(20, fontSize + (e.deltaY < 0 ? 1 : -1)));
+        body.style.fontSize = `${fontSize}px`;
+      }, { passive: false });
+
+      const closeNote = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('blur', onUp);
+        note.remove();
+      };
+      note.querySelector('.note-close').onclick = closeNote;
+      header.addEventListener('dblclick', closeNote);
+      showToast('已钉为桌面毛玻璃便签（滚轮调字号 · 双击顶栏关闭）');
+    }
+
+    // ==================== 临时存放库（渲染、搜索、多选拼图、拖进微信） ====================
+    function openVault() {
+      isVaultOpen = true;
+      document.getElementById('vaultPanel').classList.add('open');
+      renderVault();
+    }
+
+    function closeVault() {
+      if (isVaultPinned) return;
+      isVaultOpen = false;
+      document.getElementById('vaultPanel').classList.remove('open');
+      closeContextMenu();
+    }
+
+    function toggleVault() {
+      if (isVaultOpen) {
+        isVaultOpen = false;
+        document.getElementById('vaultPanel').classList.remove('open');
+      } else {
+        openVault();
+      }
+    }
+
+    function toggleVaultPinned() {
+      isVaultPinned = !isVaultPinned;
+      const btn = document.getElementById('vaultPinBtn');
+      btn.classList.toggle('bg-blue-500/20', isVaultPinned);
+      btn.classList.toggle('text-blue-400', isVaultPinned);
+      showToast(isVaultPinned ? '临时库已固定（失焦不自动收起）' : '已取消固定');
+    }
+
+    function toggleIncognito() {
+      isIncognito = !isIncognito;
+      document.getElementById('incognitoBanner').classList.toggle('hidden', !isIncognito);
+      document.getElementById('trayIncognitoDot').classList.toggle('hidden', !isIncognito);
+      document.getElementById('trayIncognitoState').textContent = isIncognito ? '开' : '关';
+      document.getElementById('vaultIncognitoBtn').classList.toggle('text-purple-400', isIncognito);
+      showToast(isIncognito ? '已开启无痕模式：新截图仅进剪贴板不落盘' : '已退出无痕模式');
+    }
+
+    function toggleStarFilter() {
+      starFilterOnly = !starFilterOnly;
+      const btn = document.getElementById('vaultStarFilterBtn');
+      btn.classList.toggle('text-amber-400', starFilterOnly);
+      btn.classList.toggle('bg-amber-500/15', starFilterOnly);
+      renderVault();
+    }
+
+    function setQuickFilter(f) {
+      quickFilter = f;
+      renderVault();
+    }
+
+    function clearSearch() {
+      searchQuery = '';
+      searchInput.value = '';
+      document.getElementById('clearSearchBtn').classList.add('hidden');
+      renderVault();
+    }
+
+    searchInput.addEventListener('focus', () => document.getElementById('quickFilterBar').classList.remove('hidden'));
+    searchInput.addEventListener('input', (e) => {
+      searchQuery = e.target.value.trim();
+      document.getElementById('clearSearchBtn').classList.toggle('hidden', !searchQuery);
+      renderVault();
+    });
+
+    function renderVault() {
+      const list = document.getElementById('vaultList');
+      const q = searchQuery.toLowerCase();
+
+      const filtered = vaultItems.filter(item => {
+        if (starFilterOnly && !item.starred) return false;
+        if (quickFilter === 'starred' && !item.starred) return false;
+        if (quickFilter === 'ocr' && !item.ocrText) return false;
+        if (q) {
+          return (item.ocrText || '').toLowerCase().includes(q) || (item.source || '').toLowerCase().includes(q);
+        }
+        return true;
+      });
+
+      const unstarredCount = vaultItems.filter(i => !i.starred).length;
+      document.getElementById('vaultCountText').textContent = `${unstarredCount} / 50 张 · Ctrl+点击多选拼图`;
+
+      const msBar = document.getElementById('multiSelectBar');
+      if (multiSelectedIds.length >= 2) {
+        msBar.classList.remove('hidden');
+        document.getElementById('multiSelectCount').textContent = `已选 ${multiSelectedIds.length} 张`;
+      } else {
+        msBar.classList.add('hidden');
+      }
+
+      if (filtered.length === 0) {
+        list.innerHTML = `<div class="py-12 text-center text-xs text-zinc-400">暂无匹配截图<br><span class="text-[10px] opacity-70">按 ${formatShortcut(shortcuts.capture)} 截取画面将自动入库</span></div>`;
+        return;
+      }
+
+      list.innerHTML = filtered.map(item => {
+        const isSel = multiSelectedIds.includes(item.id);
+        let snippetHtml = '';
+        if (q && item.ocrText && item.ocrText.toLowerCase().includes(q)) {
+          const idx = item.ocrText.toLowerCase().indexOf(q);
+          const part = item.ocrText.slice(Math.max(0, idx - 12), idx + q.length + 20);
+          const highlighted = escapeHtml(part).replace(new RegExp(escapeHtml(q), 'ig'), m => `<mark class="bg-blue-500/40 text-white rounded px-0.5">${m}</mark>`);
+          snippetHtml = `<div class="px-2 py-1 text-[10px] font-mono bg-black/55 text-zinc-200 truncate border-t border-white/10">...${highlighted}...</div>`;
+        }
+
+        return `
+          <div class="vault-card group relative rounded-xl overflow-hidden bg-black/25 border transition cursor-grab active:cursor-grabbing ${isSel ? 'border-blue-500 ring-2 ring-blue-500/40' : 'border-zinc-200/40 dark:border-white/[0.08] hover:border-blue-400/50'}"
+            draggable="true"
+            data-id="${item.id}"
+            onclick="handleCardClick(event, '${item.id}')"
+            oncontextmenu="openContextMenu(event, '${item.id}')"
+            ondragstart="handleCardDragStart(event, '${item.id}')"
+            ondragend="handleCardDragEnd()">
+            <img src="${item.dataUrl}" class="w-full max-h-[168px] object-cover block pointer-events-none" />
+            ${snippetHtml}
+
+            <!-- 悬停左上角：时间与来源 + 多选框 -->
+            <div class="absolute top-1.5 left-1.5 flex items-center gap-1.5">
+              <button onclick="event.stopPropagation(); toggleMultiSelect('${item.id}')"
+                class="w-4 h-4 rounded border flex items-center justify-center text-[10px] transition ${isSel ? 'bg-blue-500 border-blue-400 text-white opacity-100' : 'bg-black/55 border-white/40 text-transparent opacity-0 group-hover:opacity-100'}">✓</button>
+              <span class="opacity-0 group-hover:opacity-100 transition px-2 py-0.5 rounded-full bg-black/65 text-[10px] text-zinc-100 backdrop-blur-sm">${item.timeLabel} · ${escapeHtml(item.source)}</span>
+            </div>
+
+            <!-- 右上角星标 -->
+            <button onclick="event.stopPropagation(); toggleStarItem('${item.id}')"
+              class="absolute top-1.5 right-1.5 w-6 h-6 rounded-full flex items-center justify-center transition ${item.starred ? 'bg-amber-500/25 text-amber-400 opacity-100' : 'bg-black/55 text-zinc-300 opacity-0 group-hover:opacity-100 hover:text-amber-300'}"
+              title="星标锁定（免自动清理）">★</button>
+
+            <!-- 底部悬停极简微操作胶囊 -->
+            <div class="opacity-0 group-hover:opacity-100 transition absolute bottom-2 left-1/2 -translate-x-1/2 flex items-center gap-1 px-1.5 py-1 rounded-full bg-black/75 backdrop-blur-md text-[10px] text-zinc-100 shadow-lg whitespace-nowrap">
+              <button onclick="event.stopPropagation(); cardQuickAction('${item.id}', 'pin')" class="px-1.5 py-0.5 rounded-full hover:bg-white/15">贴图</button>
+              <button onclick="event.stopPropagation(); cardQuickAction('${item.id}', 'ocr')" class="px-1.5 py-0.5 rounded-full hover:bg-white/15">OCR</button>
+              <button onclick="event.stopPropagation(); cardQuickAction('${item.id}', 'cleanShare')" class="px-1.5 py-0.5 rounded-full hover:bg-indigo-500/40 text-indigo-300">✨装裱</button>
+              <button onclick="event.stopPropagation(); cardQuickAction('${item.id}', 'copy')" class="px-1.5 py-0.5 rounded-full bg-blue-500 hover:bg-blue-600 text-white">复制</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function handleCardClick(e, id) {
+      if (e.ctrlKey || e.metaKey || multiSelectedIds.length > 0) {
+        toggleMultiSelect(id);
+      } else {
+        cardQuickAction(id, 'copy');
+      }
+    }
+
+    function toggleMultiSelect(id) {
+      const idx = multiSelectedIds.indexOf(id);
+      if (idx >= 0) multiSelectedIds.splice(idx, 1);
+      else if (multiSelectedIds.length < 4) multiSelectedIds.push(id);
+      else showToast('最多同时选择 4 张截图拼图');
+      renderVault();
+    }
+
+    function clearMultiSelect() {
+      multiSelectedIds = [];
+      renderVault();
+    }
+
+    function toggleStarItem(id) {
+      const item = vaultItems.find(i => i.id === id);
+      if (!item) return;
+      item.starred = !item.starred;
+      renderVault();
+      showToast(item.starred ? '已星标锁定（免疫自动清理）' : '已取消星标');
+    }
+
+    function clearUnstarred() {
+      const before = vaultItems.length;
+      const removed = vaultItems.filter(i => !i.starred);
+      if (!removed.length) { showToast('没有可清理的未星标截图'); return; }
+      vaultItems = vaultItems.filter(i => i.starred);
+      renderVault();
+      showToast(`已清空 ${before - vaultItems.length} 张未星标截图`, '撤销', () => {
+        vaultItems = [...removed, ...vaultItems];
+        renderVault();
+      }, 3500);
+    }
+
+    function cardQuickAction(id, action) {
+      const item = vaultItems.find(i => i.id === id);
+      if (!item) return;
+      if (action === 'copy') {
+        simClipboard = { type: 'image', text: item.ocrText, image: item.dataUrl, ocrBlocks: item.ocrBlocks || [] };
+        updateClipboardStatus();
+        showToast('已复制图片（双格式：位图 + 文件路径）');
+      } else if (action === 'pin') {
+        pinImageToDesktop(item.dataUrl, 180, 120, 360, 230, item.ocrBlocks || []);
+        showToast('已钉在桌面贴图');
+      } else if (action === 'ocr') {
+        openOcrModal(item.ocrText || '未识别到文字');
+      } else if (action === 'edit') {
+        startCapture('standard', item);
+      } else if (action === 'cleanShare') {
+        const img = new Image();
+        img.onload = () => {
+          const c = document.createElement('canvas');
+          c.width = img.width; c.height = img.height;
+          c.getContext('2d').drawImage(img, 0, 0);
+          const wrapped = wrapCleanShareCanvas(c).toDataURL('image/png');
+          vaultItems.unshift({
+            ...item,
+            id: 'sv_cs_' + Date.now(),
+            dataUrl: wrapped,
+            timeLabel: '刚刚装裱',
+            source: 'Clean Share'
+          });
+          simClipboard = { type: 'image', text: item.ocrText, image: wrapped, ocrBlocks: [] };
+          renderVault();
+          showToast('✨ 已生成极简装裱分享图并复制');
+        };
+        img.src = item.dataUrl;
+      } else if (action === 'star') {
+        toggleStarItem(id);
+      } else if (action === 'delete') {
+        const idx = vaultItems.findIndex(i => i.id === id);
+        if (idx < 0) return;
+        const [deleted] = vaultItems.splice(idx, 1);
+        renderVault();
+        showToast('已删除该条截图', '撤销', () => {
+          vaultItems.splice(idx, 0, deleted);
+          renderVault();
+        }, 3200);
+      }
+    }
+
+    // ==================== 多选一键拼图 (Quick Board) ====================
+    function stitchSelected(direction) {
+      const items = multiSelectedIds.map(id => vaultItems.find(i => i.id === id)).filter(Boolean);
+      if (items.length < 2) return;
+
+      Promise.all(items.map(it => new Promise(resolve => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.src = it.dataUrl;
+      }))).then(imgs => {
+        const gap = 16, pad = 20;
+        const out = document.createElement('canvas');
+        const ctx = out.getContext('2d');
+
+        if (direction === 'horizontal') {
+          const targetH = 260;
+          const widths = imgs.map(im => Math.round(im.width * (targetH / im.height)));
+          out.width = widths.reduce((a, b) => a + b, 0) + gap * (imgs.length - 1) + pad * 2;
+          out.height = targetH + pad * 2;
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, out.width, out.height);
+
+          let cx = pad;
+          imgs.forEach((im, i) => {
+            ctx.save();
+            roundRectPath(ctx, cx, pad, widths[i], targetH, 10);
+            ctx.clip();
+            ctx.drawImage(im, cx, pad, widths[i], targetH);
+            ctx.restore();
+            drawStepBadge(ctx, cx + 18, pad + 18, i + 1);
+            cx += widths[i] + gap;
+          });
+        } else {
+          const targetW = 460;
+          const heights = imgs.map(im => Math.round(im.height * (targetW / im.width)));
+          out.width = targetW + pad * 2;
+          out.height = heights.reduce((a, b) => a + b, 0) + gap * (imgs.length - 1) + pad * 2;
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, out.width, out.height);
+
+          let cy = pad;
+          imgs.forEach((im, i) => {
+            ctx.save();
+            roundRectPath(ctx, pad, cy, targetW, heights[i], 10);
+            ctx.clip();
+            ctx.drawImage(im, pad, cy, targetW, heights[i]);
+            ctx.restore();
+            drawStepBadge(ctx, pad + 18, cy + 18, i + 1);
+            cy += heights[i] + gap;
+          });
+        }
+
+        const dataUrl = out.toDataURL('image/png');
+        vaultItems.unshift({
+          id: 'sv_board_' + Date.now(),
+          dataUrl,
+          rawDataUrl: dataUrl,
+          source: direction === 'horizontal' ? '横向对比拼图' : '纵向步骤拼图',
+          timeLabel: '刚刚合成',
+          starred: false,
+          ocrText: items.map(i => i.ocrText).join('\n'),
+          ocrBlocks: [],
+          annotations: []
+        });
+        clearMultiSelect();
+        showToast(`已合成 ${items.length} 张${direction === 'horizontal' ? '横向对比' : '纵向步骤'}拼图并复制`);
+      });
+    }
+
+    function drawStepBadge(ctx, x, y, num) {
+      ctx.beginPath();
+      ctx.arc(x, y, 12, 0, Math.PI * 2);
+      ctx.fillStyle = '#3b82f6';
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(num), x, y + 0.5);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+    }
+
+    // ==================== 拖拽让路发微信 ====================
+    let draggingCardId = null;
+    function handleCardDragStart(e, id) {
+      draggingCardId = id;
+      e.dataTransfer.setData('text/plain', id);
+      setTimeout(() => document.getElementById('vaultPanel').classList.add('drag-fade'), 30);
+    }
+
+    function handleCardDragEnd() {
+      draggingCardId = null;
+      document.getElementById('vaultPanel').classList.remove('drag-fade');
+      document.getElementById('wechatWindow').classList.remove('ring-emerald-500');
+    }
+
+    const wechatWin = document.getElementById('wechatWindow');
+    wechatWin.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      wechatWin.classList.add('ring-emerald-500');
+    });
+    wechatWin.addEventListener('dragleave', () => wechatWin.classList.remove('ring-emerald-500'));
+    wechatWin.addEventListener('drop', (e) => {
+      e.preventDefault();
+      wechatWin.classList.remove('ring-emerald-500');
+      const id = e.dataTransfer.getData('text/plain') || draggingCardId;
+      const item = vaultItems.find(i => i.id === id);
+      if (!item) return;
+
+      const msgBox = document.getElementById('wechatMessages');
+      const wrap = document.createElement('div');
+      wrap.className = 'flex items-start justify-end gap-2.5';
+      wrap.innerHTML = `
+        <div class="max-w-[78%] rounded-2xl rounded-tr-sm overflow-hidden border border-emerald-500/30 shadow-md">
+          <img src="${item.dataUrl}" class="block max-h-[160px] w-auto object-cover" />
+        </div>
+        <div class="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-500 flex items-center justify-center font-bold shrink-0">我</div>
+      `;
+      msgBox.appendChild(wrap);
+      msgBox.scrollTop = msgBox.scrollHeight;
+      showToast('已直接发送截图至微信聊天框');
+    });
+
+    // ==================== 右键菜单、托盘菜单与 OCR 弹窗 ====================
+    function openContextMenu(e, id) {
+      e.preventDefault();
+      contextMenuItemId = id;
+      const menu = document.getElementById('cardContextMenu');
+      menu.classList.remove('hidden');
+      menu.style.left = `${Math.min(e.clientX, window.innerWidth - 200)}px`;
+      menu.style.top = `${Math.min(e.clientY, window.innerHeight - 250)}px`;
+    }
+
+    function closeContextMenu() {
+      document.getElementById('cardContextMenu').classList.add('hidden');
+      contextMenuItemId = null;
+    }
+
+    function ctxAction(action) {
+      const id = contextMenuItemId;
+      closeContextMenu();
+      if (id) cardQuickAction(id, action);
+    }
+
+    function toggleTrayMenu(e) {
+      e.stopPropagation();
+      document.getElementById('trayMenu').classList.toggle('hidden');
+    }
+    function closeTrayMenu() { document.getElementById('trayMenu').classList.add('hidden'); }
+
+    function openOcrModal(text) {
+      document.getElementById('ocrTextarea').value = text;
+      document.getElementById('ocrModal').classList.remove('hidden');
+    }
+    function closeOcrModal() { document.getElementById('ocrModal').classList.add('hidden'); }
+    function copyOcrText() {
+      const t = document.getElementById('ocrTextarea').value;
+      copyToSystemClipboard(t);
+      simClipboard = { type: 'text', text: t, image: null, ocrBlocks: [] };
+      updateClipboardStatus();
+      closeOcrModal();
+      showToast('已复制全部 OCR 文字');
+    }
+
+    // 边缘防误触 300ms 停顿呼出
+    let edgeTimer = null;
+    const edgeZone = document.getElementById('edgeTriggerZone');
+    edgeZone.addEventListener('mouseenter', () => {
+      if (isVaultOpen || captureActive) return;
+      edgeTimer = setTimeout(() => openVault(), 300);
+    });
+    edgeZone.addEventListener('mouseleave', () => clearTimeout(edgeTimer));
+
+    // 点击空白处收起临时库与菜单
+    document.addEventListener('mousedown', (e) => {
+      if (!e.target.closest('#cardContextMenu')) closeContextMenu();
+      if (!e.target.closest('#trayMenu') && !e.target.closest('#trayIconBtn')) closeTrayMenu();
+      if (isVaultOpen && !isVaultPinned && !e.target.closest('#vaultPanel') && !e.target.closest('#edgeTriggerZone') && !e.target.closest('#cardContextMenu') && !e.target.closest('button')) {
+        closeVault();
+      }
+    });
+
+    // ==================== 自定义全局快捷键系统 ====================
+    const SHORTCUT_STORAGE_KEY = 'snapvault_shortcuts_v1';
+    const SHORTCUT_META = [
+      { id: 'capture',         label: '标准截图',   desc: '窗口吸附 / 框选标注' },
+      { id: 'silentOcr',       label: '无图秒提字', desc: '单击表格或文字块直出剪贴板' },
+      { id: 'pinClip',         label: '万物皆可钉', desc: '剪贴板图片/文字钉在桌面' },
+      { id: 'toggleVault',     label: '临时存放库', desc: '呼出或收起亚克力悬浮库' },
+      { id: 'toggleIncognito', label: '无痕模式',   desc: '切换截图仅进剪贴板不落盘' }
+    ];
+
+    const SHORTCUT_PRESETS = {
+      default: {
+        capture:         { ctrl: false, alt: true,  shift: false, code: 'KeyA',  keyLabel: 'A' },
+        silentOcr:       { ctrl: false, alt: true,  shift: false, code: 'KeyT',  keyLabel: 'T' },
+        pinClip:         { ctrl: false, alt: true,  shift: false, code: 'KeyP',  keyLabel: 'P' },
+        toggleVault:     { ctrl: false, alt: true,  shift: false, code: 'Space', keyLabel: 'Space' },
+        toggleIncognito: { ctrl: false, alt: true,  shift: true,  code: 'KeyI',  keyLabel: 'I' }
+      },
+      fn: {
+        capture:         { ctrl: false, alt: false, shift: false, code: 'F1', keyLabel: 'F1' },
+        silentOcr:       { ctrl: false, alt: false, shift: false, code: 'F2', keyLabel: 'F2' },
+        pinClip:         { ctrl: false, alt: false, shift: false, code: 'F3', keyLabel: 'F3' },
+        toggleVault:     { ctrl: false, alt: false, shift: false, code: 'F4', keyLabel: 'F4' },
+        toggleIncognito: { ctrl: false, alt: false, shift: false, code: 'F6', keyLabel: 'F6' }
+      },
+      ctrlShift: {
+        capture:         { ctrl: true, alt: false, shift: true, code: 'KeyA', keyLabel: 'A' },
+        silentOcr:       { ctrl: true, alt: false, shift: true, code: 'KeyT', keyLabel: 'T' },
+        pinClip:         { ctrl: true, alt: false, shift: true, code: 'KeyP', keyLabel: 'P' },
+        toggleVault:     { ctrl: true, alt: false, shift: true, code: 'KeyV', keyLabel: 'V' },
+        toggleIncognito: { ctrl: true, alt: false, shift: true, code: 'KeyI', keyLabel: 'I' }
+      }
+    };
+
+    function clonePreset(name) {
+      return JSON.parse(JSON.stringify(SHORTCUT_PRESETS[name] || SHORTCUT_PRESETS.default));
+    }
+
+    function loadShortcuts() {
+      try {
+        const raw = localStorage.getItem(SHORTCUT_STORAGE_KEY);
+        if (raw) return { ...clonePreset('default'), ...JSON.parse(raw) };
+      } catch (_) {}
+      return clonePreset('default');
+    }
+
+    function saveShortcuts() {
+      try { localStorage.setItem(SHORTCUT_STORAGE_KEY, JSON.stringify(shortcuts)); } catch (_) {}
+    }
+
+    let shortcuts = loadShortcuts();
+    let recordingActionId = null;
+
+    function formatShortcut(sc) {
+      if (!sc || !sc.code) return '未设置';
+      const parts = [];
+      if (sc.ctrl) parts.push('Ctrl');
+      if (sc.alt) parts.push('Alt');
+      if (sc.shift) parts.push('Shift');
+      parts.push(sc.keyLabel || sc.code);
+      return parts.join('+');
+    }
+
+    function isSameShortcut(a, b) {
+      return !!a && !!b && a.ctrl === b.ctrl && a.alt === b.alt && a.shift === b.shift && a.code === b.code;
+    }
+
+    function matchesShortcut(e, sc) {
+      if (!sc || !sc.code) return false;
+      return (e.ctrlKey || e.metaKey) === sc.ctrl && e.altKey === sc.alt && e.shiftKey === sc.shift && e.code === sc.code;
+    }
+
+    function syncShortcutUI() {
+      const capStr = formatShortcut(shortcuts.capture);
+      const ocrStr = formatShortcut(shortcuts.silentOcr);
+      const pinStr = formatShortcut(shortcuts.pinClip);
+      const vaultStr = formatShortcut(shortcuts.toggleVault);
+
+      document.getElementById('trayKbdCapture').textContent = capStr;
+      document.getElementById('trayKbdOcr').textContent = ocrStr;
+      document.getElementById('trayKbdPin').textContent = pinStr;
+      document.getElementById('trayKbdVault').textContent = vaultStr;
+      updateClipboardStatus();
+    }
+
+    function openShortcutModal() {
+      recordingActionId = null;
+      renderShortcutList();
+      setShortcutHint('点击任意右侧键位框，直接按下新组合键即可修改（支持 F1–F12 或 Ctrl/Alt/Shift 组合）', false);
+      document.getElementById('shortcutModal').classList.remove('hidden');
+    }
+
+    function closeShortcutModal() {
+      recordingActionId = null;
+      document.getElementById('shortcutModal').classList.add('hidden');
+    }
+
+    function setShortcutHint(msg, isError) {
+      const el = document.getElementById('shortcutHint');
+      el.textContent = msg;
+      el.className = isError
+        ? 'mt-2.5 text-[11px] text-rose-400 font-medium min-h-[16px]'
+        : 'mt-2.5 text-[11px] text-zinc-400 min-h-[16px]';
+    }
+
+    function startRecordingShortcut(id) {
+      recordingActionId = (recordingActionId === id) ? null : id;
+      renderShortcutList();
+      if (recordingActionId) {
+        const meta = SHORTCUT_META.find(m => m.id === id);
+        setShortcutHint(`正在录制「${meta.label}」的新快捷键，请直接按键（按 Esc 取消）...`, false);
+      } else {
+        setShortcutHint('已取消录制', false);
+      }
+    }
+
+    function renderShortcutList() {
+      const container = document.getElementById('shortcutList');
+      container.innerHTML = SHORTCUT_META.map(m => {
+        const isRec = recordingActionId === m.id;
+        const text = isRec ? '请按下组合键...' : formatShortcut(shortcuts[m.id]);
+        return `
+          <div class="flex items-center justify-between px-2.5 py-2 rounded-lg bg-zinc-900/[0.04] dark:bg-white/[0.04] border border-zinc-200/50 dark:border-white/[0.06]">
+            <div>
+              <div class="text-xs font-medium">${m.label}</div>
+              <div class="text-[10px] text-zinc-400">${m.desc}</div>
+            </div>
+            <button onclick="startRecordingShortcut('${m.id}')"
+              class="min-w-[108px] px-2.5 py-1 rounded-md font-mono text-[11px] transition text-center ${
+                isRec
+                  ? 'bg-blue-500 text-white ring-2 ring-blue-400/50 animate-pulse'
+                  : 'bg-zinc-900/10 dark:bg-black/35 hover:bg-blue-500/15 hover:text-blue-400 text-zinc-700 dark:text-zinc-200 border border-zinc-300/40 dark:border-white/10'
+              }">
+              ${text}
+            </button>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function applyShortcutPreset(name) {
+      shortcuts = clonePreset(name);
+      recordingActionId = null;
+      saveShortcuts();
+      syncShortcutUI();
+      renderShortcutList();
+      const names = { default: '默认 Alt 系', fn: '避让 QQ/微信 (F1–F4)', ctrlShift: 'Ctrl+Shift 系' };
+      setShortcutHint(`已切换至「${names[name]}」预设方案`, false);
+      showToast(`已应用快捷键预设：${names[name]}`);
+    }
+
+    function resetDefaultShortcuts() {
+      applyShortcutPreset('default');
+    }
+
+    function extractKeyLabel(e) {
+      const c = e.code;
+      if (/^Key[A-Z]$/.test(c)) return c.slice(3);
+      if (/^Digit[0-9]$/.test(c)) return c.slice(5);
+      if (/^F([1-9]|1[0-2])$/.test(c)) return c;
+      if (c === 'Space') return 'Space';
+      const map = { Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/' };
+      return map[c] || (e.key && e.key.length === 1 ? e.key.toUpperCase() : c);
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (recordingActionId) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === 'Escape') {
+          recordingActionId = null;
+          renderShortcutList();
+          setShortcutHint('已取消录制', false);
+          return;
+        }
+        const modifierCodes = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight'];
+        if (modifierCodes.includes(e.code)) return;
+
+        const isFnKey = /^F([1-9]|1[0-2])$/.test(e.code);
+        const hasMod = e.ctrlKey || e.metaKey || e.altKey || e.shiftKey;
+        if (!hasMod && !isFnKey) {
+          setShortcutHint('为避免打字误触，请使用 Ctrl / Alt / Shift 组合键，或 F1–F12 功能键', true);
+          return;
+        }
+
+        const candidate = {
+          ctrl: e.ctrlKey || e.metaKey,
+          alt: e.altKey,
+          shift: e.shiftKey,
+          code: e.code,
+          keyLabel: extractKeyLabel(e)
+        };
+
+        const conflictMeta = SHORTCUT_META.find(m => m.id !== recordingActionId && isSameShortcut(shortcuts[m.id], candidate));
+        if (conflictMeta) {
+          setShortcutHint(`键位 ${formatShortcut(candidate)} 与「${conflictMeta.label}」冲突，请换一个组合键`, true);
+          return;
+        }
+
+        const targetMeta = SHORTCUT_META.find(m => m.id === recordingActionId);
+        shortcuts[recordingActionId] = candidate;
+        recordingActionId = null;
+        saveShortcuts();
+        syncShortcutUI();
+        renderShortcutList();
+        setShortcutHint(`已将「${targetMeta.label}」修改为 ${formatShortcut(candidate)}`, false);
+        showToast(`快捷键已更新：${targetMeta.label} → ${formatShortcut(candidate)}`);
+        return;
+      }
+
+      if (!document.getElementById('shortcutModal').classList.contains('hidden')) {
+        if (e.key === 'Escape') closeShortcutModal();
+        return;
+      }
+
+      if (matchesShortcut(e, shortcuts.capture)) { e.preventDefault(); startCapture('standard'); return; }
+      if (matchesShortcut(e, shortcuts.silentOcr)) { e.preventDefault(); startCapture('silentOcr'); return; }
+      if (matchesShortcut(e, shortcuts.pinClip)) { e.preventDefault(); pinClipboard(); return; }
+      if (matchesShortcut(e, shortcuts.toggleVault)) { e.preventDefault(); toggleVault(); return; }
+      if (matchesShortcut(e, shortcuts.toggleIncognito)) { e.preventDefault(); toggleIncognito(); return; }
+
+      if (captureActive && capturePhase === 'annotating' && (e.key === 'l' || e.key === 'L')) {
+        e.preventDefault();
+        setTool('spotlight');
+        return;
+      }
+
+      if (!captureActive && !isVaultOpen && activePinController && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'TEXTAREA') {
+        if (e.key === 'd' || e.key === 'D') { e.preventDefault(); activePinController.cycleMode(); return; }
+        if (e.key === 't' || e.key === 'T') { e.preventDefault(); activePinController.toggleTextSelect(); return; }
+      }
+
+      if (e.key === 'Escape') {
+        if (captureActive) { cancelCapture(); return; }
+        if (!document.getElementById('ocrModal').classList.contains('hidden')) { closeOcrModal(); return; }
+        if (isVaultOpen) {
+          if (multiSelectedIds.length) clearMultiSelect();
+          else if (searchQuery) clearSearch();
+          else closeVault();
+        }
+        return;
+      }
+
+      if (captureActive && capturePhase === 'annotating' && e.key === 'Enter') {
+        e.preventDefault();
+        finishCapture('copy');
+        return;
+      }
+
+      if (captureActive && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        undoAnnotation();
+        return;
+      }
+
+      if (isVaultOpen && !captureActive && document.activeElement !== searchInput && !e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
+        searchInput.focus();
+      }
+    });
+
+    // ==================== 初始化示例历史截图 ====================
+    function makeMockThumb(title, subtitle, accent) {
+      const c = document.createElement('canvas');
+      c.width = 420; c.height = 220;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#111827';
+      ctx.fillRect(0, 0, 420, 220);
+      ctx.fillStyle = accent;
+      ctx.fillRect(0, 0, 420, 6);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 16px "Microsoft YaHei UI", sans-serif';
+      ctx.fillText(title, 20, 52);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '13px Consolas, monospace';
+      subtitle.split('\n').forEach((line, i) => ctx.fillText(line, 20, 92 + i * 24));
+      return c.toDataURL('image/png');
+    }
+
+    function initMockVault() {
+      const t1 = makeMockThumb('HTTP 403 Forbidden · 网关报错', 'gateway-02 token expired\nDxgiCapturer.AcquireNextFrame()', '#f43f5e');
+      const t2 = makeMockThumb('顺丰快递取件通知', '取件码：8-3-4029（南门丰巢柜）\n请于 24 小时内领取', '#f59e0b');
+      vaultItems = [
+        {
+          id: 'sv_mock_1',
+          dataUrl: t1,
+          rawDataUrl: t1,
+          source: 'VSCode',
+          timeLabel: '2分钟前',
+          starred: true,
+          ocrText: 'HTTP 403 Forbidden 网关报错 gateway-02 token expired DxgiCapturer',
+          ocrBlocks: [{ text: 'HTTP 403 Forbidden', rx: 0.05, ry: 0.16, rw: 0.7, rh: 0.14 }],
+          annotations: []
+        },
+        {
+          id: 'sv_mock_2',
+          dataUrl: t2,
+          rawDataUrl: t2,
+          source: 'WeChat',
+          timeLabel: '15分钟前',
+          starred: false,
+          ocrText: '顺丰快递取件通知 取件码 8-3-4029 南门丰巢柜',
+          ocrBlocks: [{ text: '取件码：8-3-4029', rx: 0.05, ry: 0.36, rw: 0.65, rh: 0.14 }],
+          annotations: []
+        }
+      ];
+      renderVault();
+    }
+
+    window.addEventListener('load', () => {
+      initMockVault();
+      syncShortcutUI();
+      setTimeout(() => openVault(), 260);
+    });
+  </script>
+</body>
+</html>
