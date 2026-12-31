@@ -657,8 +657,8 @@ internal static unsafe class Program
         {
             ActionFeedbackHub.Notify(
                 FeedbackLevel.Success,
-                "操作提示工作正常",
-                "顶部居中轻提示 · 鼠标点击穿透 · 悬停自动透明不挡操作",
+                "灵动岛提示工作正常",
+                "按需展开 · 鼠标点击穿透 · 悬停自动透明",
                 key: "test-hud",
                 forceHud: true);
         };

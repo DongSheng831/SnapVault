@@ -1083,7 +1083,7 @@ internal sealed unsafe class ControlPanelWindow : IDisposable
 
         (string Title, string Desc, bool Value)[] items =
         [
-            ("操作浮窗提示 (HUD)", "每次截图、OCR、贴图、复制及状态切换时，在屏幕顶部居中弹出轻量穿透提示", _settings.EnableActionHud),
+            ("操作浮窗提示 (HUD)", "每次截图、OCR、贴图或状态切换时，在屏幕顶部按需展开灵动胶囊提示", _settings.EnableActionHud),
             ("系统托盘气泡通知", "同步发送 Windows 原生托盘气泡通知（默认关闭，仅异常告警时兜底）", _settings.EnableTrayBalloon),
             ("右侧边缘悬停呼出临时库", "鼠标贴近屏幕右侧中部 300ms 自动滑出临时存放库", _settings.EdgeTriggerEnabled),
             ("自动收录剪贴板图片", "复制其他应用的图片时自动归档进临时存放库（无痕模式下暂停）", _settings.ClipboardAutoCapture),

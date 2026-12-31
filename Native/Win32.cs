@@ -61,6 +61,7 @@ internal static unsafe class Win32
     internal const uint WM_MOUSEACTIVATE = 0x0021;
     internal const uint WM_CONTEXTMENU = 0x007B;
     internal const uint WM_DISPLAYCHANGE = 0x007E;
+    internal const uint WM_NCHITTEST = 0x0084;
     internal const uint WM_KEYDOWN = 0x0100;
     internal const uint WM_KEYUP = 0x0101;
     internal const uint WM_CHAR = 0x0102;
@@ -90,6 +91,9 @@ internal static unsafe class Win32
     internal const uint TME_LEAVE = 0x00000002;
     internal const uint LWA_COLORKEY = 0x00000001;
     internal const uint LWA_ALPHA = 0x00000002;
+    internal const byte AC_SRC_OVER = 0x00;
+    internal const byte AC_SRC_ALPHA = 0x01;
+    internal const uint ULW_ALPHA = 0x00000002;
     internal const uint WDA_NONE = 0x00000000;
     internal const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
 
@@ -328,6 +332,22 @@ internal static unsafe class Win32
                 Math.Max(a.Right, b.Right),
                 Math.Max(a.Bottom, b.Bottom));
         }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SIZE
+    {
+        public int cx;
+        public int cy;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct BLENDFUNCTION
+    {
+        public byte BlendOp;
+        public byte BlendFlags;
+        public byte SourceConstantAlpha;
+        public byte AlphaFormat;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -768,8 +788,31 @@ internal static unsafe class Win32
     internal static extern int CombineRgn(nint hrgnDest, nint hrgnSrc1, nint hrgnSrc2, int iMode);
 
     [DllImport("gdi32.dll", SetLastError = true)]
+    internal static extern nint CreateCompatibleDC(nint hdc);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool DeleteDC(nint hdc);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    internal static extern nint SelectObject(nint hdc, nint h);
+
+    [DllImport("gdi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool DeleteObject(nint ho);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool UpdateLayeredWindow(
+        nint hWnd,
+        nint hdcDst,
+        POINT* pptDst,
+        SIZE* psize,
+        nint hdcSrc,
+        POINT* pptSrc,
+        uint crKey,
+        BLENDFUNCTION* pblend,
+        uint dwFlags);
 
     // Shell32
     [DllImport("shell32.dll", SetLastError = true)]

@@ -15,24 +15,26 @@ namespace SnapVault.UI;
 internal sealed unsafe class FeedbackToastWindow : IDisposable
 {
     private const string WindowClassName = "SnapVault_FeedbackToast";
-    private const int LogicalWidth = 300;
-    private const int MaxActiveToasts = 2;
-    private const float OuterPad = 6f;
-    private const float CardGap = 5f;
-    private const byte NormalAlpha = 235;
-    private const byte HoverGhostAlpha = 48;
-    private const nuint RefreshTimerId = 0x6501;
-    private const uint RefreshIntervalMs = 50;
+    private const int HostDipWidth = 460;
+    private const int HostDipHeight = 80;
+    private const float MinPillWidth = 180f;
+    private const float MaxPillWidth = 412f;
+    private const float CompactPillHeight = 38f;
+    private const float DetailedPillHeight = 48f;
+    private const float TopRestOffsetDip = 8f;
 
-    private sealed class ToastEntry
+    private const nuint AnimTimerId = 0x6501;
+    private const uint AnimIntervalMs = 16; // ~60fps
+    private const float EnterDurationSec = 0.22f;
+    private const float ExitDurationSec = 0.16f;
+    private const float HoverGhostOpacity = 0.18f;
+
+    private enum AnimPhase
     {
-        public string? Key { get; init; }
-        public FeedbackLevel Level { get; set; }
-        public string Title { get; set; } = string.Empty;
-        public string Detail { get; set; } = string.Empty;
-        public long CreatedTick { get; set; }
-        public int DurationMs { get; set; }
-        public float CardHeightDip { get; set; }
+        Hidden = 0,
+        Entering = 1,
+        Visible = 2,
+        Exiting = 3
     }
 
     // Strong static delegate reference so GC never collects WndProc.
@@ -41,51 +43,75 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
     private static FeedbackToastWindow? s_activeInstance;
     private static bool s_classRegistered;
 
-    private readonly Func<bool>? _isRightEdgeOccupied;
-    private readonly List<ToastEntry> _items = [];
-
     private nint _hwnd;
     private float _dpi = 96f;
+    private int _winX;
+    private int _winY;
     private int _clientPixelW;
     private int _clientPixelH;
     private bool _isVisible;
     private bool _timerActive;
-    private byte _currentAlpha = NormalAlpha;
     private bool _disposed;
+
+    // GDI DIB backing surface for Per-Pixel Alpha UpdateLayeredWindow
+    private nint _memDc;
+    private nint _dibBitmap;
+    private nint _oldBitmap;
 
     // Direct2D / DirectWrite resources
     private ID2D1Factory? _d2dFactory;
     private IDWriteFactory? _dwriteFactory;
-    private ID2D1HwndRenderTarget? _renderTarget;
-    private ID2D1SolidColorBrush? _acrylicBgBrush;
-    private ID2D1SolidColorBrush? _cardBgBrush;
-    private ID2D1SolidColorBrush? _borderBrush;
+    private ID2D1DCRenderTarget? _dcRenderTarget;
+    private ID2D1SolidColorBrush? _shadowOuterBrush;
+    private ID2D1SolidColorBrush? _shadowInnerBrush;
+    private ID2D1SolidColorBrush? _pillBgBrush;
+    private ID2D1SolidColorBrush? _topHighlightBrush;
+    private ID2D1SolidColorBrush? _rimBorderBrush;
+    private ID2D1SolidColorBrush? _accentBrush;
+    private ID2D1SolidColorBrush? _accentGlowBrush;
     private ID2D1SolidColorBrush? _titleBrush;
     private ID2D1SolidColorBrush? _detailBrush;
     private ID2D1SolidColorBrush? _whiteBrush;
     private ID2D1SolidColorBrush? _trackBgBrush;
-    private ID2D1SolidColorBrush? _infoBrush;
-    private ID2D1SolidColorBrush? _successBrush;
-    private ID2D1SolidColorBrush? _warningBrush;
-    private ID2D1SolidColorBrush? _errorBrush;
-    private ID2D1SolidColorBrush? _stealthBrush;
     private IDWriteTextFormat? _titleFormat;
     private IDWriteTextFormat? _detailFormat;
     private IDWriteTextFormat? _badgeFormat;
 
-    internal bool IsVisible => _isVisible && _hwnd != 0 && !_disposed;
-    internal int ActiveCount => _items.Count;
+    // Dynamic Island state
+    private AnimPhase _phase = AnimPhase.Hidden;
+    private string? _activeKey;
+    private FeedbackLevel _level = FeedbackLevel.Info;
+    private string _title = string.Empty;
+    private string _detail = string.Empty;
+    private long _showTick;
+    private int _durationMs;
+    private long _lastFrameTick;
+    private float _enterProgress;
+    private float _exitProgress;
+    private float _pulsePhase;
 
-    internal FeedbackToastWindow(Func<bool>? isRightEdgeOccupied = null)
+    // Animated geometry & color
+    private float _curWidth = 120f;
+    private float _targetWidth = 220f;
+    private float _curHeight = CompactPillHeight;
+    private float _targetHeight = CompactPillHeight;
+    private float _curYOffset;
+    private float _hoverAlpha = 1.0f;
+    private Color4 _curAccent = GetAccentColor(FeedbackLevel.Info);
+    private Color4 _targetAccent = GetAccentColor(FeedbackLevel.Info);
+
+    internal bool IsVisible => _isVisible && _hwnd != 0 && !_disposed;
+    internal int ActiveCount => _phase is AnimPhase.Entering or AnimPhase.Visible ? 1 : 0;
+
+    internal FeedbackToastWindow(Func<bool>? _ = null)
     {
-        _isRightEdgeOccupied = isRightEdgeOccupied;
     }
 
     internal void ShowToast(
         FeedbackLevel level,
         string title,
         string detail = "",
-        int durationMs = 2600,
+        int durationMs = 1800,
         string? key = null)
     {
         if (_disposed || string.IsNullOrWhiteSpace(title))
@@ -94,131 +120,92 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         }
 
         MemoryTrimmer.CancelScheduledTrim();
-        long now = Environment.TickCount64;
-        string cleanDetail = detail ?? string.Empty;
-        float cardH = ComputeCardHeight(cleanDetail);
+        EnsureWindowCreated();
+        UpdateMonitorHostGeometry();
 
-        ToastEntry? existing = null;
-        if (!string.IsNullOrEmpty(key))
-        {
-            for (int i = 0; i < _items.Count; i++)
-            {
-                if (string.Equals(_items[i].Key, key, StringComparison.Ordinal))
-                {
-                    existing = _items[i];
-                    break;
-                }
-            }
-        }
+        string cleanTitle = title.Trim();
+        string cleanDetail = (detail ?? string.Empty).Replace('\r', ' ').Replace('\n', ' ').Trim();
+        MeasureTargetPill(cleanTitle, cleanDetail, out float targetW, out float targetH);
 
-        if (existing is not null)
+        _activeKey = key;
+        _level = level;
+        _title = cleanTitle;
+        _detail = cleanDetail;
+        _showTick = Environment.TickCount64;
+        _durationMs = durationMs;
+        _targetWidth = targetW;
+        _targetHeight = targetH;
+        _targetAccent = GetAccentColor(level);
+
+        if (_phase is AnimPhase.Hidden or AnimPhase.Exiting)
         {
-            existing.Level = level;
-            existing.Title = title;
-            existing.Detail = cleanDetail;
-            existing.CreatedTick = now;
-            existing.DurationMs = durationMs;
-            existing.CardHeightDip = cardH;
+            _phase = AnimPhase.Entering;
+            _enterProgress = 0f;
+            _exitProgress = 0f;
+            _curWidth = 96f;
+            _curHeight = targetH;
+            _curAccent = _targetAccent;
+            _curYOffset = -14f;
         }
         else
         {
-            while (_items.Count >= MaxActiveToasts)
-            {
-                int removeIdx = -1;
-                for (int i = 0; i < _items.Count; i++)
-                {
-                    if (_items[i].DurationMs >= 0)
-                    {
-                        removeIdx = i;
-                        break;
-                    }
-                }
-                _items.RemoveAt(removeIdx >= 0 ? removeIdx : 0);
-            }
-
-            _items.Add(new ToastEntry
-            {
-                Key = key,
-                Level = level,
-                Title = title,
-                Detail = cleanDetail,
-                CreatedTick = now,
-                DurationMs = durationMs,
-                CardHeightDip = cardH
-            });
+            // Morph smoothly from current width/height/color to new target
+            _phase = AnimPhase.Visible;
         }
 
-        EnsureWindowCreated();
-        UpdatePlacementAndShow();
+        _lastFrameTick = Environment.TickCount64;
+        if (!_isVisible)
+        {
+            _isVisible = true;
+            Win32.ShowWindow(_hwnd, Win32.SW_SHOWNOACTIVATE);
+        }
+
         EnsureTimerRunning();
-        Win32.InvalidateRect(_hwnd, null, false);
+        RenderFrameAndPresent();
     }
 
     internal void DismissByKey(string key)
     {
-        if (_disposed || string.IsNullOrEmpty(key))
+        if (_disposed || string.IsNullOrEmpty(key) || _phase is AnimPhase.Hidden or AnimPhase.Exiting)
         {
             return;
         }
 
-        bool removed = false;
-        for (int i = _items.Count - 1; i >= 0; i--)
+        if (string.Equals(_activeKey, key, StringComparison.Ordinal))
         {
-            if (string.Equals(_items[i].Key, key, StringComparison.Ordinal))
-            {
-                _items.RemoveAt(i);
-                removed = true;
-            }
-        }
-
-        if (!removed)
-        {
-            return;
-        }
-
-        if (_items.Count == 0)
-        {
-            HideWindow();
-        }
-        else if (_hwnd != 0)
-        {
-            UpdatePlacementAndShow();
-            Win32.InvalidateRect(_hwnd, null, false);
+            _phase = AnimPhase.Exiting;
+            _exitProgress = 0f;
+            _lastFrameTick = Environment.TickCount64;
+            EnsureTimerRunning();
         }
     }
 
-    private float ComputeCardHeight(string detail)
+    private void MeasureTargetPill(string title, string detail, out float targetW, out float targetH)
     {
-        if (string.IsNullOrWhiteSpace(detail))
+        float titleW = MeasureTextWidth(title, _titleFormat, 120f);
+        if (string.IsNullOrEmpty(detail))
         {
-            return 38f;
+            targetH = CompactPillHeight;
+            targetW = Math.Clamp(titleW + 52f, MinPillWidth, MaxPillWidth);
         }
-
-        if (detail.Contains('\n') || detail.Length > 26)
+        else
         {
-            return 58f;
+            float detailW = MeasureTextWidth(detail, _detailFormat, 140f);
+            float contentW = Math.Max(titleW, detailW);
+            targetH = DetailedPillHeight;
+            targetW = Math.Clamp(contentW + 58f, MinPillWidth, MaxPillWidth);
         }
-
-        return 48f;
     }
 
-    private float ComputeTotalDipHeight()
+    private float MeasureTextWidth(string text, IDWriteTextFormat? format, float fallback)
     {
-        if (_items.Count == 0)
+        if (_dwriteFactory is null || format is null || string.IsNullOrEmpty(text))
         {
-            return 56f;
+            return fallback;
         }
 
-        float total = OuterPad * 2f;
-        for (int i = 0; i < _items.Count; i++)
-        {
-            total += _items[i].CardHeightDip;
-            if (i > 0)
-            {
-                total += CardGap;
-            }
-        }
-        return total;
+        using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(text, format, 600f, 40f);
+        return layout.Metrics.WidthIncludingTrailingWhitespace;
     }
 
     private void EnsureWindowCreated()
@@ -232,9 +219,9 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         _hwnd = Win32.CreateWindowExW(
             Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE | Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT,
             WindowClassName,
-            "SnapVault Feedback",
+            "SnapVault Dynamic Island",
             Win32.WS_POPUP | Win32.WS_CLIPSIBLINGS | Win32.WS_CLIPCHILDREN,
-            0, 0, LogicalWidth, 56,
+            0, 0, HostDipWidth, HostDipHeight,
             0, 0, hInstance, 0);
 
         if (_hwnd == 0)
@@ -246,14 +233,11 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         uint dpiVal = Win32.GetDpiForWindow(_hwnd);
         _dpi = dpiVal >= 96 ? dpiVal : 96f;
 
-        DwmBackdrop.EnableAcrylic(_hwnd, darkMode: true, roundedCorners: true);
-        Win32.SetLayeredWindowAttributes(_hwnd, 0, NormalAlpha, Win32.LWA_ALPHA);
-        _currentAlpha = NormalAlpha;
         Win32.SetWindowDisplayAffinity(_hwnd, Win32.WDA_EXCLUDEFROMCAPTURE);
         CreateDirect2DResources();
     }
 
-    private void UpdatePlacementAndShow()
+    private void UpdateMonitorHostGeometry()
     {
         if (_hwnd == 0) return;
 
@@ -268,13 +252,12 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         _dpi = dpiVal >= 96 ? dpiVal : 96f;
         float scale = _dpi / 96f;
 
-        int pixelW = Math.Max(240, (int)MathF.Round(LogicalWidth * scale));
-        int pixelH = Math.Max(42, (int)MathF.Round(ComputeTotalDipHeight() * scale));
-        int margin = (int)MathF.Round(12f * scale);
+        int pixelW = Math.Max(320, (int)MathF.Round(HostDipWidth * scale));
+        int pixelH = Math.Max(64, (int)MathF.Round(HostDipHeight * scale));
+        int margin = (int)MathF.Round(4f * scale);
 
-        // Top-center placement so it never blocks bottom-right app buttons, tray, or scrollbars.
-        int x = work.Left + Math.Max(margin, (work.Width - pixelW) / 2);
-        int y = work.Top + margin;
+        _winX = work.Left + Math.Max(0, (work.Width - pixelW) / 2);
+        _winY = work.Top + margin;
 
         bool sizeChanged = pixelW != _clientPixelW || pixelH != _clientPixelH;
         _clientPixelW = pixelW;
@@ -283,42 +266,12 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         Win32.SetWindowPos(
             _hwnd,
             Win32.HWND_TOPMOST,
-            x, y, pixelW, pixelH,
-            Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
+            _winX, _winY, _clientPixelW, _clientPixelH,
+            Win32.SWP_NOACTIVATE);
 
         if (sizeChanged)
         {
-            ResizeRenderTarget();
-        }
-
-        UpdateHoverGhostOpacity();
-
-        if (!_isVisible)
-        {
-            _isVisible = true;
-            Win32.ShowWindow(_hwnd, Win32.SW_SHOWNOACTIVATE);
-        }
-    }
-
-    private void UpdateHoverGhostOpacity()
-    {
-        if (_hwnd == 0) return;
-
-        bool nearCursor = false;
-        if (Win32.GetCursorPos(out Win32.POINT curPt) && Win32.GetWindowRect(_hwnd, out Win32.RECT winRect))
-        {
-            const int pad = 8;
-            nearCursor = curPt.X >= winRect.Left - pad &&
-                         curPt.X <= winRect.Right + pad &&
-                         curPt.Y >= winRect.Top - pad &&
-                         curPt.Y <= winRect.Bottom + pad;
-        }
-
-        byte targetAlpha = nearCursor ? HoverGhostAlpha : NormalAlpha;
-        if (targetAlpha != _currentAlpha)
-        {
-            _currentAlpha = targetAlpha;
-            Win32.SetLayeredWindowAttributes(_hwnd, 0, targetAlpha, Win32.LWA_ALPHA);
+            RecreateDcSurfaceAndTarget();
         }
     }
 
@@ -326,18 +279,21 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
     {
         if (_hwnd != 0 && !_timerActive)
         {
-            Win32.SetTimer(_hwnd, RefreshTimerId, RefreshIntervalMs, 0);
+            Win32.SetTimer(_hwnd, AnimTimerId, AnimIntervalMs, 0);
             _timerActive = true;
         }
     }
 
     private void HideWindow()
     {
+        _phase = AnimPhase.Hidden;
+        _activeKey = null;
+
         if (_hwnd == 0) return;
 
         if (_timerActive)
         {
-            Win32.KillTimer(_hwnd, RefreshTimerId);
+            Win32.KillTimer(_hwnd, AnimTimerId);
             _timerActive = false;
         }
 
@@ -351,40 +307,265 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
 
     private void OnTimerTick()
     {
-        if (_items.Count == 0)
+        if (_phase == AnimPhase.Hidden)
         {
             HideWindow();
             return;
         }
 
         long now = Environment.TickCount64;
-        bool anyExpired = false;
-        for (int i = _items.Count - 1; i >= 0; i--)
+        float dt = Math.Clamp((now - _lastFrameTick) / 1000f, 0.004f, 0.05f);
+        _lastFrameTick = now;
+
+        _pulsePhase = (_pulsePhase + dt * 3.8f) % (MathF.PI * 2f);
+
+        float lerpRate = 1f - MathF.Exp(-18f * dt);
+        _curHeight += (_targetHeight - _curHeight) * lerpRate;
+        _curAccent = LerpColor(_curAccent, _targetAccent, lerpRate);
+
+        if (_phase == AnimPhase.Entering)
         {
-            ToastEntry item = _items[i];
-            if (item.DurationMs >= 0 && now - item.CreatedTick >= item.DurationMs)
+            _enterProgress = Math.Min(1f, _enterProgress + dt / EnterDurationSec);
+            float ease = EaseOutBack(_enterProgress);
+            _curWidth = 96f + (_targetWidth - 96f) * ease;
+            _curYOffset = -14f * (1f - EaseOutCubic(_enterProgress));
+
+            if (_enterProgress >= 1f)
             {
-                _items.RemoveAt(i);
-                anyExpired = true;
+                _phase = AnimPhase.Visible;
+                _curWidth = _targetWidth;
+                _curYOffset = 0f;
+            }
+        }
+        else if (_phase == AnimPhase.Visible)
+        {
+            _curWidth += (_targetWidth - _curWidth) * lerpRate;
+            _curYOffset += (0f - _curYOffset) * lerpRate;
+
+            if (_durationMs >= 0 && now - _showTick >= _durationMs)
+            {
+                _phase = AnimPhase.Exiting;
+                _exitProgress = 0f;
+            }
+        }
+        else if (_phase == AnimPhase.Exiting)
+        {
+            _exitProgress = Math.Min(1f, _exitProgress + dt / ExitDurationSec);
+            float ease = EaseOutCubic(_exitProgress);
+            _curWidth = Math.Max(88f, _targetWidth * (1f - 0.55f * ease));
+            _curYOffset = -14f * ease;
+
+            if (_exitProgress >= 1f)
+            {
+                HideWindow();
+                return;
             }
         }
 
-        if (_items.Count == 0)
+        // Smooth hover ghost-fade when cursor approaches the actual pill bounds
+        bool nearPill = IsCursorNearPill();
+        float targetHoverAlpha = nearPill ? HoverGhostOpacity : 1.0f;
+        _hoverAlpha += (targetHoverAlpha - _hoverAlpha) * (1f - MathF.Exp(-16f * dt));
+
+        RenderFrameAndPresent();
+    }
+
+    private bool IsCursorNearPill()
+    {
+        if (!Win32.GetCursorPos(out Win32.POINT curPt))
         {
-            HideWindow();
+            return false;
+        }
+
+        float scale = Math.Max(96f, _dpi) / 96f;
+        float pillLeftDip = (HostDipWidth - _curWidth) * 0.5f;
+        float pillTopDip = TopRestOffsetDip + _curYOffset;
+        const float padDip = 10f;
+
+        int leftPx = _winX + (int)MathF.Round((pillLeftDip - padDip) * scale);
+        int topPx = _winY + (int)MathF.Round((pillTopDip - padDip) * scale);
+        int rightPx = _winX + (int)MathF.Round((pillLeftDip + _curWidth + padDip) * scale);
+        int bottomPx = _winY + (int)MathF.Round((pillTopDip + _curHeight + padDip) * scale);
+
+        return curPt.X >= leftPx && curPt.X <= rightPx && curPt.Y >= topPx && curPt.Y <= bottomPx;
+    }
+
+    private void RenderFrameAndPresent()
+    {
+        if (_dcRenderTarget is null || _memDc == 0 || _hwnd == 0 || _clientPixelW <= 0 || _clientPixelH <= 0)
+        {
             return;
         }
 
-        if (anyExpired)
+        long now = Environment.TickCount64;
+        float pillW = Math.Clamp(_curWidth, 72f, HostDipWidth - 16f);
+        float pillH = Math.Clamp(_curHeight, 32f, HostDipHeight - 16f);
+        float pillX = (HostDipWidth - pillW) * 0.5f;
+        float pillY = TopRestOffsetDip + _curYOffset;
+        float radius = pillH * 0.5f;
+
+        var pillRect = new RectangleF(pillX, pillY, pillW, pillH);
+        var pillRr = new RoundedRectangle(pillRect, radius, radius);
+
+        _dcRenderTarget.BindDC(_memDc, new RawRect(0, 0, _clientPixelW, _clientPixelH));
+        _dcRenderTarget.BeginDraw();
+        bool needRecreate = false;
+        try
         {
-            UpdatePlacementAndShow();
+            _dcRenderTarget.Clear(new Color4(0f, 0f, 0f, 0f));
+
+            // 1. Multi-layer soft ambient shadow
+            _dcRenderTarget.FillRoundedRectangle(
+                new RoundedRectangle(new RectangleF(pillX - 2f, pillY + 4f, pillW + 4f, pillH + 3f), radius + 2f, radius + 2f),
+                _shadowOuterBrush!);
+            _dcRenderTarget.FillRoundedRectangle(
+                new RoundedRectangle(new RectangleF(pillX, pillY + 2f, pillW, pillH + 1f), radius, radius),
+                _shadowInnerBrush!);
+
+            // 2. Deep dark frosted-glass Dynamic Island body
+            _dcRenderTarget.FillRoundedRectangle(pillRr, _pillBgBrush!);
+
+            // 3. Subtle semantic accent aura + crisp outer rim
+            _accentBrush!.Color = _curAccent;
+            _accentGlowBrush!.Color = new Color4(_curAccent.R, _curAccent.G, _curAccent.B, 0.24f);
+            _dcRenderTarget.DrawRoundedRectangle(
+                new RoundedRectangle(new RectangleF(pillX + 0.5f, pillY + 0.5f, pillW - 1f, pillH - 1f), radius - 0.5f, radius - 0.5f),
+                _rimBorderBrush!,
+                1.0f,
+                null!);
+            _dcRenderTarget.DrawRoundedRectangle(
+                new RoundedRectangle(new RectangleF(pillX + 0.75f, pillY + 0.75f, pillW - 1.5f, pillH - 1.5f), radius - 0.75f, radius - 0.75f),
+                _accentGlowBrush,
+                1.0f,
+                null!);
+
+            // Subtle top inner glass specular highlight
+            float hiInset = Math.Min(radius * 0.65f, 18f);
+            if (pillW > hiInset * 2f + 12f)
+            {
+                _dcRenderTarget.DrawLine(
+                    new Vector2(pillX + hiInset, pillY + 1.2f),
+                    new Vector2(pillX + pillW - hiInset, pillY + 1.2f),
+                    _topHighlightBrush!,
+                    0.9f,
+                    null);
+            }
+
+            // Clip content smoothly inside the expanding/contracting capsule
+            using ID2D1RoundedRectangleGeometry clipGeo = _d2dFactory!.CreateRoundedRectangleGeometry(pillRr);
+            var layerParams = new LayerParameters
+            {
+                ContentBounds = new RawRectF(pillX, pillY, pillX + pillW, pillY + pillH),
+                GeometricMask = clipGeo,
+                MaskAntialiasMode = AntialiasMode.PerPrimitive,
+                MaskTransform = Matrix3x2.Identity,
+                Opacity = 1.0f,
+                LayerOptions = LayerOptions.None
+            };
+
+            _dcRenderTarget.PushLayer(layerParams, null);
+            try
+            {
+                // 4. Left semantic status circle badge (with breathing pulse halo for ongoing tasks)
+                float badgeCx = pillX + 20f;
+                float badgeCy = pillY + pillH * 0.5f;
+                if (_durationMs < 0)
+                {
+                    float pulse = 0.5f + 0.5f * MathF.Sin(_pulsePhase);
+                    _accentGlowBrush.Color = new Color4(_curAccent.R, _curAccent.G, _curAccent.B, 0.16f + 0.24f * pulse);
+                    _dcRenderTarget.FillEllipse(new Ellipse(new Vector2(badgeCx, badgeCy), 11.5f + 2.2f * pulse, 11.5f + 2.2f * pulse), _accentGlowBrush);
+                }
+
+                _dcRenderTarget.FillEllipse(new Ellipse(new Vector2(badgeCx, badgeCy), 8.5f, 8.5f), _accentBrush);
+                _dcRenderTarget.DrawText(
+                    GetLevelGlyph(_level),
+                    _badgeFormat!,
+                    new Rect(badgeCx - 6f, badgeCy - 6.5f, 12f, 13f),
+                    _whiteBrush!);
+
+                // 5. Title & optional compact detail
+                float textX = pillX + 36f;
+                float textW = Math.Max(40f, pillW - 50f);
+                if (string.IsNullOrEmpty(_detail))
+                {
+                    _dcRenderTarget.DrawText(
+                        _title,
+                        _titleFormat!,
+                        new Rect(textX, pillY + (pillH - 17f) * 0.5f, textW, 18f),
+                        _titleBrush!);
+                }
+                else
+                {
+                    _dcRenderTarget.DrawText(
+                        _title,
+                        _titleFormat!,
+                        new Rect(textX, pillY + 7f, textW, 16f),
+                        _titleBrush!);
+                    _dcRenderTarget.DrawText(
+                        _detail,
+                        _detailFormat!,
+                        new Rect(textX, pillY + 24f, textW, 15f),
+                        _detailBrush!);
+                }
+
+                // 6. Centered subtle bottom countdown bar inside pill
+                if (_durationMs > 0)
+                {
+                    float remainRatio = Math.Clamp(1f - (now - _showTick) / (float)_durationMs, 0f, 1f);
+                    float trackW = Math.Max(24f, pillW - radius * 1.4f);
+                    float trackX = pillX + (pillW - trackW) * 0.5f;
+                    float trackY = pillY + pillH - 3.2f;
+                    _dcRenderTarget.FillRoundedRectangle(
+                        new RoundedRectangle(new RectangleF(trackX, trackY, trackW, 1.8f), 0.9f, 0.9f),
+                        _trackBgBrush!);
+                    if (remainRatio > 0.01f)
+                    {
+                        _dcRenderTarget.FillRoundedRectangle(
+                            new RoundedRectangle(new RectangleF(trackX, trackY, trackW * remainRatio, 1.8f), 0.9f, 0.9f),
+                            _accentBrush);
+                    }
+                }
+            }
+            finally
+            {
+                _dcRenderTarget.PopLayer();
+            }
         }
-        else
+        finally
         {
-            UpdateHoverGhostOpacity();
+            if (_dcRenderTarget.EndDraw().Failure)
+            {
+                needRecreate = true;
+            }
         }
 
-        Win32.InvalidateRect(_hwnd, null, false);
+        if (needRecreate)
+        {
+            RecreateDcSurfaceAndTarget();
+            return;
+        }
+
+        float phaseAlpha = _phase switch
+        {
+            AnimPhase.Entering => EaseOutCubic(_enterProgress),
+            AnimPhase.Exiting => 1f - EaseOutCubic(_exitProgress),
+            _ => 1f
+        };
+        float totalAlpha = Math.Clamp(phaseAlpha * _hoverAlpha, 0f, 1f);
+        byte masterAlpha = (byte)Math.Clamp((int)MathF.Round(totalAlpha * 255f), 0, 255);
+
+        var dstPt = new Win32.POINT { X = _winX, Y = _winY };
+        var srcPt = new Win32.POINT { X = 0, Y = 0 };
+        var wndSize = new Win32.SIZE { cx = _clientPixelW, cy = _clientPixelH };
+        var blend = new Win32.BLENDFUNCTION
+        {
+            BlendOp = Win32.AC_SRC_OVER,
+            BlendFlags = 0,
+            SourceConstantAlpha = masterAlpha,
+            AlphaFormat = Win32.AC_SRC_ALPHA
+        };
+
+        Win32.UpdateLayeredWindow(_hwnd, 0, &dstPt, &wndSize, _memDc, &srcPt, 0, &blend, Win32.ULW_ALPHA);
     }
 
     private static void EnsureClassRegistered(nint hInstance)
@@ -436,40 +617,20 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
             case Win32.WM_MOUSEACTIVATE:
                 return 3; // MA_NOACTIVATE
 
-            case 0x0084: // WM_NCHITTEST -> HTTRANSPARENT for full click-through
-                return -1;
-
-            case Win32.WM_SIZE:
-                _clientPixelW = (int)(lParam.ToInt64() & 0xFFFF);
-                _clientPixelH = (int)((lParam.ToInt64() >> 16) & 0xFFFF);
-                ResizeRenderTarget();
-                return 0;
+            case Win32.WM_NCHITTEST:
+                return -1; // HTTRANSPARENT for full click-through
 
             case Win32.WM_DPICHANGED:
                 _dpi = (float)(wParam & 0xFFFF);
                 if (_isVisible)
                 {
-                    UpdatePlacementAndShow();
-                    Win32.InvalidateRect(hWnd, null, false);
+                    UpdateMonitorHostGeometry();
+                    RenderFrameAndPresent();
                 }
                 return 0;
-
-            case Win32.WM_PAINT:
-            {
-                Win32.BeginPaint(hWnd, out Win32.PAINTSTRUCT ps);
-                try
-                {
-                    Render();
-                }
-                finally
-                {
-                    Win32.EndPaint(hWnd, ref ps);
-                }
-                return 0;
-            }
 
             case Win32.WM_TIMER:
-                if (wParam == RefreshTimerId)
+                if (wParam == AnimTimerId)
                 {
                     OnTimerTick();
                 }
@@ -478,7 +639,7 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
             case Win32.WM_DESTROY:
                 if (_timerActive)
                 {
-                    Win32.KillTimer(hWnd, RefreshTimerId);
+                    Win32.KillTimer(hWnd, AnimTimerId);
                     _timerActive = false;
                 }
                 _hwnd = 0;
@@ -494,119 +655,130 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         }
     }
 
-    private float ToDip(int px) => px * 96f / Math.Max(96f, _dpi);
-
-    private void Render()
+    private void CreateDirect2DResources()
     {
-        if (_renderTarget is null || _clientPixelW <= 0 || _clientPixelH <= 0)
+        _d2dFactory = D2D1.D2D1CreateFactory<ID2D1Factory>();
+        _dwriteFactory = DWrite.DWriteCreateFactory<IDWriteFactory>();
+
+        _titleFormat = _dwriteFactory.CreateTextFormat("Microsoft YaHei UI", null, FontWeight.SemiBold, Vortice.DirectWrite.FontStyle.Normal, FontStretch.Normal, 12.0f, "zh-CN");
+        _titleFormat.WordWrapping = WordWrapping.NoWrap;
+
+        _detailFormat = _dwriteFactory.CreateTextFormat("Microsoft YaHei UI", null, FontWeight.Normal, Vortice.DirectWrite.FontStyle.Normal, FontStretch.Normal, 10.5f, "zh-CN");
+        _detailFormat.WordWrapping = WordWrapping.NoWrap;
+
+        _badgeFormat = _dwriteFactory.CreateTextFormat("Segoe UI", null, FontWeight.Bold, Vortice.DirectWrite.FontStyle.Normal, FontStretch.Normal, 10.0f, "en-US");
+        _badgeFormat.TextAlignment = TextAlignment.Center;
+
+        RecreateDcSurfaceAndTarget();
+    }
+
+    private void RecreateDcSurfaceAndTarget()
+    {
+        DisposeDcAndRenderTargetResources();
+        if (_d2dFactory is null || _hwnd == 0) return;
+
+        int w = Math.Max(1, _clientPixelW > 0 ? _clientPixelW : HostDipWidth);
+        int h = Math.Max(1, _clientPixelH > 0 ? _clientPixelH : HostDipHeight);
+
+        _memDc = Win32.CreateCompatibleDC(0);
+        if (_memDc == 0) return;
+
+        var bmi = new Win32.BITMAPINFO
         {
+            bmiHeader = new Win32.BITMAPINFOHEADER
+            {
+                biSize = (uint)sizeof(Win32.BITMAPINFOHEADER),
+                biWidth = w,
+                biHeight = -h, // Top-down premultiplied BGRA DIB
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = Win32.BI_RGB
+            }
+        };
+
+        _dibBitmap = Win32.CreateDIBSection(_memDc, ref bmi, Win32.DIB_RGB_COLORS, out _, 0, 0);
+        if (_dibBitmap == 0)
+        {
+            Win32.DeleteDC(_memDc);
+            _memDc = 0;
             return;
         }
 
-        float dipW = ToDip(_clientPixelW);
-        float dipH = ToDip(_clientPixelH);
-        long now = Environment.TickCount64;
+        _oldBitmap = Win32.SelectObject(_memDc, _dibBitmap);
 
-        _renderTarget.BeginDraw();
-        try
+        var rtProps = new RenderTargetProperties(
+            RenderTargetType.Default,
+            new PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
+            _dpi,
+            _dpi,
+            RenderTargetUsage.None,
+            Vortice.Direct2D1.FeatureLevel.Default);
+
+        _dcRenderTarget = _d2dFactory.CreateDCRenderTarget(rtProps);
+        _shadowOuterBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(0f, 0f, 0f, 0.24f));
+        _shadowInnerBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(0f, 0f, 0f, 0.36f));
+        _pillBgBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(18 / 255f, 20 / 255f, 26 / 255f, 0.92f));
+        _topHighlightBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.16f));
+        _rimBorderBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.12f));
+        _accentBrush = _dcRenderTarget.CreateSolidColorBrush(_curAccent);
+        _accentGlowBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(_curAccent.R, _curAccent.G, _curAccent.B, 0.24f));
+        _titleBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(244 / 255f, 244 / 255f, 245 / 255f, 1.0f));
+        _detailBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(161 / 255f, 161 / 255f, 170 / 255f, 1.0f));
+        _whiteBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.98f));
+        _trackBgBrush = _dcRenderTarget.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.10f));
+    }
+
+    private void DisposeDcAndRenderTargetResources()
+    {
+        _trackBgBrush?.Dispose();
+        _trackBgBrush = null;
+        _whiteBrush?.Dispose();
+        _whiteBrush = null;
+        _detailBrush?.Dispose();
+        _detailBrush = null;
+        _titleBrush?.Dispose();
+        _titleBrush = null;
+        _accentGlowBrush?.Dispose();
+        _accentGlowBrush = null;
+        _accentBrush?.Dispose();
+        _accentBrush = null;
+        _rimBorderBrush?.Dispose();
+        _rimBorderBrush = null;
+        _topHighlightBrush?.Dispose();
+        _topHighlightBrush = null;
+        _pillBgBrush?.Dispose();
+        _pillBgBrush = null;
+        _shadowInnerBrush?.Dispose();
+        _shadowInnerBrush = null;
+        _shadowOuterBrush?.Dispose();
+        _shadowOuterBrush = null;
+        _dcRenderTarget?.Dispose();
+        _dcRenderTarget = null;
+
+        if (_memDc != 0)
         {
-            _renderTarget.Clear(new Color4(0f, 0f, 0f, 0f));
-
-            // Unified Win11 Acrylic glass host
-            _renderTarget.FillRectangle(new RawRectF(0f, 0f, dipW, dipH), _acrylicBgBrush!);
-            _renderTarget.DrawRoundedRectangle(
-                new RoundedRectangle(new RectangleF(0.5f, 0.5f, dipW - 1f, dipH - 1f), 10f, 10f),
-                _borderBrush!,
-                1f,
-                null!);
-
-            float curY = OuterPad;
-            float cardW = dipW - OuterPad * 2f;
-
-            for (int i = 0; i < _items.Count; i++)
+            if (_oldBitmap != 0)
             {
-                ToastEntry item = _items[i];
-                float cardH = item.CardHeightDip;
-                var cardRect = new RectangleF(OuterPad, curY, cardW, cardH);
-
-                _renderTarget.FillRoundedRectangle(new RoundedRectangle(cardRect, 8f, 8f), _cardBgBrush!);
-                _renderTarget.DrawRoundedRectangle(new RoundedRectangle(cardRect, 8f, 8f), _borderBrush!, 0.8f, null!);
-
-                ID2D1SolidColorBrush accentBrush = GetLevelBrush(item.Level);
-                string badgeGlyph = GetLevelGlyph(item.Level);
-
-                // Left 3.5px accent bar
-                var accentBar = new RectangleF(cardRect.Left + 4f, cardRect.Top + 6f, 3.0f, cardH - 12f);
-                _renderTarget.FillRoundedRectangle(new RoundedRectangle(accentBar, 1.5f, 1.5f), accentBrush);
-
-                // Semantic circle badge
-                float badgeCx = cardRect.Left + 19f;
-                float badgeCy = cardRect.Top + (string.IsNullOrWhiteSpace(item.Detail) ? cardH * 0.5f : 16f);
-                _renderTarget.FillEllipse(new Ellipse(new Vector2(badgeCx, badgeCy), 7.5f, 7.5f), accentBrush);
-                _renderTarget.DrawText(
-                    badgeGlyph,
-                    _badgeFormat!,
-                    new Rect(badgeCx - 6f, badgeCy - 6.5f, 12f, 13f),
-                    _whiteBrush!);
-
-                float textLeft = cardRect.Left + 32f;
-                float textWidth = Math.Max(80f, cardRect.Right - textLeft - 8f);
-
-                if (string.IsNullOrWhiteSpace(item.Detail))
-                {
-                    _renderTarget.DrawText(
-                        item.Title,
-                        _titleFormat!,
-                        new Rect(textLeft, cardRect.Top + (cardH - 18f) * 0.5f, textWidth, 18f),
-                        _titleBrush!);
-                }
-                else
-                {
-                    _renderTarget.DrawText(
-                        item.Title,
-                        _titleFormat!,
-                        new Rect(textLeft, cardRect.Top + 6f, textWidth, 16f),
-                        _titleBrush!);
-                    _renderTarget.DrawText(
-                        item.Detail,
-                        _detailFormat!,
-                        new Rect(textLeft, cardRect.Top + 23f, textWidth, cardH - 27f),
-                        _detailBrush!);
-                }
-
-                // Bottom 2px countdown progress bar (omit for sticky durationMs < 0)
-                if (item.DurationMs > 0)
-                {
-                    float remainRatio = Math.Clamp(1f - (now - item.CreatedTick) / (float)item.DurationMs, 0f, 1f);
-                    float barX = cardRect.Left + 6f;
-                    float barY = cardRect.Bottom - 3f;
-                    float barW = Math.Max(0f, cardRect.Width - 12f);
-                    _renderTarget.FillRectangle(new RawRectF(barX, barY, barX + barW, barY + 2f), _trackBgBrush!);
-                    if (remainRatio > 0f)
-                    {
-                        _renderTarget.FillRectangle(new RawRectF(barX, barY, barX + barW * remainRatio, barY + 2f), accentBrush);
-                    }
-                }
-
-                curY += cardH + CardGap;
+                Win32.SelectObject(_memDc, _oldBitmap);
+                _oldBitmap = 0;
             }
-        }
-        finally
-        {
-            if (_renderTarget.EndDraw().Failure)
+            if (_dibBitmap != 0)
             {
-                RecreateRenderTarget();
+                Win32.DeleteObject(_dibBitmap);
+                _dibBitmap = 0;
             }
+            Win32.DeleteDC(_memDc);
+            _memDc = 0;
         }
     }
 
-    private ID2D1SolidColorBrush GetLevelBrush(FeedbackLevel level) => level switch
+    private static Color4 GetAccentColor(FeedbackLevel level) => level switch
     {
-        FeedbackLevel.Success => _successBrush!,
-        FeedbackLevel.Warning => _warningBrush!,
-        FeedbackLevel.Error => _errorBrush!,
-        FeedbackLevel.Stealth => _stealthBrush!,
-        _ => _infoBrush!
+        FeedbackLevel.Success => new Color4(16 / 255f, 185 / 255f, 129 / 255f, 1.0f),
+        FeedbackLevel.Warning => new Color4(245 / 255f, 158 / 255f, 11 / 255f, 1.0f),
+        FeedbackLevel.Error => new Color4(244 / 255f, 63 / 255f, 94 / 255f, 1.0f),
+        FeedbackLevel.Stealth => new Color4(168 / 255f, 85 / 255f, 247 / 255f, 1.0f),
+        _ => new Color4(56 / 255f, 189 / 255f, 248 / 255f, 1.0f)
     };
 
     private static string GetLevelGlyph(FeedbackLevel level) => level switch
@@ -618,82 +790,24 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         _ => "i"
     };
 
-    private void CreateDirect2DResources()
+    private static Color4 LerpColor(Color4 a, Color4 b, float t) => new(
+        a.R + (b.R - a.R) * t,
+        a.G + (b.G - a.G) * t,
+        a.B + (b.B - a.B) * t,
+        a.A + (b.A - a.A) * t);
+
+    private static float EaseOutCubic(float t)
     {
-        _d2dFactory = D2D1.D2D1CreateFactory<ID2D1Factory>();
-        _dwriteFactory = DWrite.DWriteCreateFactory<IDWriteFactory>();
-
-        _titleFormat = _dwriteFactory.CreateTextFormat("Microsoft YaHei UI", null, FontWeight.SemiBold, Vortice.DirectWrite.FontStyle.Normal, FontStretch.Normal, 12.0f, "zh-CN");
-        _titleFormat.WordWrapping = WordWrapping.NoWrap;
-        _detailFormat = _dwriteFactory.CreateTextFormat("Microsoft YaHei UI", null, FontWeight.Normal, Vortice.DirectWrite.FontStyle.Normal, FontStretch.Normal, 11.0f, "zh-CN");
-        _badgeFormat = _dwriteFactory.CreateTextFormat("Segoe UI", null, FontWeight.Bold, Vortice.DirectWrite.FontStyle.Normal, FontStretch.Normal, 10.0f, "en-US");
-        _badgeFormat.TextAlignment = TextAlignment.Center;
-
-        RecreateRenderTarget();
+        float inv = 1f - Math.Clamp(t, 0f, 1f);
+        return 1f - inv * inv * inv;
     }
 
-    private void RecreateRenderTarget()
+    private static float EaseOutBack(float t)
     {
-        DisposeRenderTargetResources();
-        if (_d2dFactory is null || _hwnd == 0) return;
-
-        int w = Math.Max(1, _clientPixelW > 0 ? _clientPixelW : LogicalWidth);
-        int h = Math.Max(1, _clientPixelH > 0 ? _clientPixelH : 72);
-
-        var rtProps = new RenderTargetProperties(
-            RenderTargetType.Default,
-            new PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
-            _dpi,
-            _dpi,
-            RenderTargetUsage.None,
-            Vortice.Direct2D1.FeatureLevel.Default);
-
-        var hwndProps = new HwndRenderTargetProperties
-        {
-            Hwnd = _hwnd,
-            PixelSize = new SizeI(w, h),
-            PresentOptions = PresentOptions.None
-        };
-
-        _renderTarget = _d2dFactory.CreateHwndRenderTarget(rtProps, hwndProps);
-        _acrylicBgBrush = _renderTarget.CreateSolidColorBrush(new Color4(21 / 255f, 23 / 255f, 30 / 255f, 0.84f));
-        _cardBgBrush = _renderTarget.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.045f));
-        _borderBrush = _renderTarget.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.10f));
-        _titleBrush = _renderTarget.CreateSolidColorBrush(new Color4(244 / 255f, 244 / 255f, 245 / 255f, 1.0f));
-        _detailBrush = _renderTarget.CreateSolidColorBrush(new Color4(161 / 255f, 161 / 255f, 170 / 255f, 1.0f));
-        _whiteBrush = _renderTarget.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.96f));
-        _trackBgBrush = _renderTarget.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.10f));
-        _infoBrush = _renderTarget.CreateSolidColorBrush(new Color4(56 / 255f, 189 / 255f, 248 / 255f, 1.0f));
-        _successBrush = _renderTarget.CreateSolidColorBrush(new Color4(16 / 255f, 185 / 255f, 129 / 255f, 1.0f));
-        _warningBrush = _renderTarget.CreateSolidColorBrush(new Color4(245 / 255f, 158 / 255f, 11 / 255f, 1.0f));
-        _errorBrush = _renderTarget.CreateSolidColorBrush(new Color4(244 / 255f, 63 / 255f, 94 / 255f, 1.0f));
-        _stealthBrush = _renderTarget.CreateSolidColorBrush(new Color4(168 / 255f, 85 / 255f, 247 / 255f, 1.0f));
-    }
-
-    private void ResizeRenderTarget()
-    {
-        if (_renderTarget is not null && _clientPixelW > 0 && _clientPixelH > 0)
-        {
-            _renderTarget.Resize(new SizeI(_clientPixelW, _clientPixelH));
-        }
-    }
-
-    private void DisposeRenderTargetResources()
-    {
-        _stealthBrush?.Dispose();
-        _errorBrush?.Dispose();
-        _warningBrush?.Dispose();
-        _successBrush?.Dispose();
-        _infoBrush?.Dispose();
-        _trackBgBrush?.Dispose();
-        _whiteBrush?.Dispose();
-        _detailBrush?.Dispose();
-        _titleBrush?.Dispose();
-        _borderBrush?.Dispose();
-        _cardBgBrush?.Dispose();
-        _acrylicBgBrush?.Dispose();
-        _renderTarget?.Dispose();
-        _renderTarget = null;
+        const float c1 = 1.35f;
+        const float c3 = c1 + 1f;
+        float x = Math.Clamp(t, 0f, 1f) - 1f;
+        return 1f + c3 * x * x * x + c1 * x * x;
     }
 
     public void Dispose()
@@ -706,14 +820,14 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         {
             if (_timerActive)
             {
-                Win32.KillTimer(_hwnd, RefreshTimerId);
+                Win32.KillTimer(_hwnd, AnimTimerId);
                 _timerActive = false;
             }
             Win32.DestroyWindow(_hwnd);
             _hwnd = 0;
         }
 
-        DisposeRenderTargetResources();
+        DisposeDcAndRenderTargetResources();
         _badgeFormat?.Dispose();
         _detailFormat?.Dispose();
         _titleFormat?.Dispose();
@@ -726,19 +840,18 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         FeedbackToastWindow? toast = null;
         try
         {
-            toast = new FeedbackToastWindow(() => true);
-            toast.ShowToast(FeedbackLevel.Success, "截图完成", "1280×720 · 3.2ms · 已复制剪贴板", 2500, "smoke-1");
-            toast.ShowToast(FeedbackLevel.Info, "离线 OCR 提取", "已提取 142 字", 2500, "smoke-2");
-            toast.ShowToast(FeedbackLevel.Stealth, "无痕模式", "新截图仅进剪贴板不落盘", 2500, "smoke-3");
-            toast.Render();
-            int countBeforeDismiss = toast.ActiveCount;
-            toast.DismissByKey("smoke-3");
-            toast.Render();
-            int countAfterDismiss = toast.ActiveCount;
+            toast = new FeedbackToastWindow();
+            toast.ShowToast(FeedbackLevel.Info, "正在离线识别文字…", "", -1, "smoke-morph");
+            float w1 = toast._targetWidth;
+            toast.ShowToast(FeedbackLevel.Success, "离线 OCR 提取", "已提取 142 字并复制剪贴板", 1800, "smoke-morph");
+            float w2 = toast._targetWidth;
+            toast.OnTimerTick();
+            toast.DismissByKey("smoke-morph");
+
             nint exStyle = Win32.GetWindowLongPtrW(toast._hwnd, Win32.GWL_EXSTYLE);
             bool clickThrough = (exStyle & (nint)Win32.WS_EX_LAYERED) != 0 && (exStyle & (nint)Win32.WS_EX_TRANSPARENT) != 0;
-            bool ok = toast.IsVisible && countBeforeDismiss == 2 && countAfterDismiss == 1 && clickThrough;
-            detail = $"Toast {toast._clientPixelW}x{toast._clientPixelH}, Count={countBeforeDismiss}->{countAfterDismiss}, ClickThrough={clickThrough}";
+            bool ok = toast.IsVisible && toast._phase == AnimPhase.Exiting && w2 > w1 && clickThrough;
+            detail = $"DynamicPill {toast._clientPixelW}x{toast._clientPixelH}, Morph={w1:F0}->{w2:F0}, ClickThrough={clickThrough}";
             return ok;
         }
         catch (Exception ex)
