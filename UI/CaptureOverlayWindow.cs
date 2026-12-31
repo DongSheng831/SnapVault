@@ -703,10 +703,21 @@ internal sealed unsafe class CaptureOverlayWindow : IDisposable
 
     private static nint StaticWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
     {
-        CaptureOverlayWindow? instance = s_activeInstance;
-        if (instance is not null && (instance._hwnd == 0 || instance._hwnd == hWnd))
+        try
         {
-            return instance.HandleMessage(hWnd, msg, wParam, lParam);
+            CaptureOverlayWindow? instance = s_activeInstance;
+            if (instance is not null && (instance._hwnd == 0 || instance._hwnd == hWnd))
+            {
+                return instance.HandleMessage(hWnd, msg, wParam, lParam);
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.Error("CaptureOverlay", $"StaticWndProc(msg=0x{msg:X})", ex);
+            if (s_activeInstance is { _closed: false } active)
+            {
+                try { active.CancelAndClose(); } catch { }
+            }
         }
         return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
@@ -1405,7 +1416,7 @@ internal sealed unsafe class CaptureOverlayWindow : IDisposable
 
             case Win32.VK_C:
             {
-                string hex = _screen.FormatHexColor(_cursorScreen.X, _cursorScreen.Y);
+                string hex = GetCursorHexColor();
                 if (CopyUnicodeTextToClipboard(hex))
                 {
                     _copiedHexNotice = $"已复制 {hex}";
@@ -2380,6 +2391,43 @@ internal sealed unsafe class CaptureOverlayWindow : IDisposable
         }
     }
 
+    private string GetCursorHexColor()
+    {
+        if (!_isScrollablePreview)
+        {
+            return _screen.FormatHexColor(_cursorScreen.X, _cursorScreen.Y);
+        }
+
+        if (_previewRawBgra is null || _previewRawW <= 0 || _previewRawH <= 0)
+        {
+            return "#000000";
+        }
+
+        FoldCutLayout foldLayout = GetActiveFoldLayout();
+        Win32.RECT vp = ComputeScrollableViewportRect(foldLayout, out float zoom, out _);
+        float lx = _cursorScreen.X - _screen.VirtualBounds.Left;
+        float ly = _cursorScreen.Y - _screen.VirtualBounds.Top;
+        if (vp.Width <= 0 || vp.Height <= 0 || lx < vp.Left || lx >= vp.Right || ly < vp.Top || ly >= vp.Bottom)
+        {
+            return "#000000";
+        }
+
+        float safeZoom = Math.Max(0.05f, zoom);
+        int rawX = Math.Clamp((int)MathF.Floor((lx - vp.Left) / safeZoom), 0, _previewRawW - 1);
+        float dispY = (_scrollOffsetY + (ly - vp.Top)) / safeZoom;
+        int rawY = Math.Clamp((int)MathF.Floor(foldLayout.DisplayYToRawY(dispY)), 0, _previewRawH - 1);
+        long offset = ((long)rawY * _previewRawW + rawX) * 4;
+        if (offset < 0 || offset + 2 >= _previewRawBgra.Length)
+        {
+            return "#000000";
+        }
+
+        byte b = _previewRawBgra[offset + 0];
+        byte g = _previewRawBgra[offset + 1];
+        byte r = _previewRawBgra[offset + 2];
+        return $"#{r:X2}{g:X2}{b:X2}";
+    }
+
     private void ConfirmSelection(CaptureCompletionAction action)
     {
         if (_closed) return;
@@ -2401,7 +2449,7 @@ internal sealed unsafe class CaptureOverlayWindow : IDisposable
         {
             rawCropped = _screen.CropBgra(target, out rawW, out rawH);
         }
-        string hex = _isScrollablePreview ? "#000000" : _screen.FormatHexColor(_cursorScreen.X, _cursorScreen.Y);
+        string hex = GetCursorHexColor();
 
         var clonedAnnotations = new List<VectorAnnotation>(_annotations.Count);
         for (int i = 0; i < _annotations.Count; i++)
@@ -2446,7 +2494,7 @@ internal sealed unsafe class CaptureOverlayWindow : IDisposable
         _closed = true;
 
         CancelOcrScan();
-        string hex = _screen.FormatHexColor(_cursorScreen.X, _cursorScreen.Y);
+        string hex = GetCursorHexColor();
         CloseWindowOnly();
         DiagnosticsLog.Info("CaptureOverlay", "Cancelled and closed");
         _onCompleted(new CaptureOverlayResult(
@@ -2635,7 +2683,8 @@ internal sealed unsafe class CaptureOverlayWindow : IDisposable
                 }
             }
         }
-        else
+        else if (_screen.Width > 0 && _screen.Height > 0 &&
+                 _screen.BgraPixels.Length >= (long)_screen.Stride * _screen.Height)
         {
             fixed (byte* pPixels = _screen.BgraPixels)
             {

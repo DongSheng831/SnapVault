@@ -56,7 +56,12 @@ internal sealed unsafe class CapturedScreen : IDisposable
 
         int localX = Math.Clamp(screenX - VirtualBounds.Left, 0, Width - 1);
         int localY = Math.Clamp(screenY - VirtualBounds.Top, 0, Height - 1);
-        int offset = localY * Stride + localX * 4;
+        long offset = (long)localY * Stride + (long)localX * 4;
+        if (offset < 0 || offset + 2 >= _bgraPixels.Length)
+        {
+            r = g = b = 0;
+            return;
+        }
 
         b = _bgraPixels[offset + 0];
         g = _bgraPixels[offset + 1];
@@ -81,11 +86,18 @@ internal sealed unsafe class CapturedScreen : IDisposable
             return [];
         }
 
-        int dstStride = cropWidth * 4;
-        byte[] result = new byte[dstStride * cropHeight];
-
         int srcStartX = clipped.Left - VirtualBounds.Left;
         int srcStartY = clipped.Top - VirtualBounds.Top;
+        long requiredBytes = (long)(srcStartY + cropHeight - 1) * Stride + (long)(srcStartX + cropWidth) * 4;
+        if (srcStartX < 0 || srcStartY < 0 || requiredBytes > _bgraPixels.Length)
+        {
+            cropWidth = 0;
+            cropHeight = 0;
+            return [];
+        }
+
+        int dstStride = cropWidth * 4;
+        byte[] result = new byte[dstStride * cropHeight];
 
         fixed (byte* pSrcBase = _bgraPixels)
         fixed (byte* pDstBase = result)

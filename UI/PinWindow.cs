@@ -605,16 +605,23 @@ internal sealed unsafe class PinWindow : IDisposable
 
     private static nint StaticWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
     {
-        PinWindow? instance = null;
-        lock (s_instancesLock)
+        try
         {
-            s_instances.TryGetValue(hWnd, out instance);
-        }
-        instance ??= s_creatingInstance;
+            PinWindow? instance = null;
+            lock (s_instancesLock)
+            {
+                s_instances.TryGetValue(hWnd, out instance);
+            }
+            instance ??= s_creatingInstance;
 
-        if (instance is not null)
+            if (instance is not null)
+            {
+                return instance.HandleMessage(hWnd, msg, wParam, lParam);
+            }
+        }
+        catch (Exception ex)
         {
-            return instance.HandleMessage(hWnd, msg, wParam, lParam);
+            DiagnosticsLog.Error("PinWindow", $"StaticWndProc(msg=0x{msg:X})", ex);
         }
         return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
@@ -1377,7 +1384,14 @@ internal sealed unsafe class PinWindow : IDisposable
         }
         finally
         {
-            _renderTarget.EndDraw();
+            if (_renderTarget.EndDraw().Failure)
+            {
+                RecreateDirect2DResources();
+                if (_hwnd != 0)
+                {
+                    Win32.InvalidateRect(_hwnd, null, false);
+                }
+            }
         }
     }
 
@@ -1540,6 +1554,49 @@ internal sealed unsafe class PinWindow : IDisposable
         }
 
         Win32.SetCursor(Win32.LoadCursorW(0, idc));
+    }
+
+    private void RecreateDirect2DResources()
+    {
+        _pillFormat?.Dispose();
+        _pillFormat = null;
+        _hudFormat?.Dispose();
+        _hudFormat = null;
+        _closeHoverBrush?.Dispose();
+        _closeHoverBrush = null;
+        _ocrSelectBrush?.Dispose();
+        _ocrSelectBrush = null;
+        _ocrHoverBrush?.Dispose();
+        _ocrHoverBrush = null;
+        _amberBrush?.Dispose();
+        _amberBrush = null;
+        _greenBrush?.Dispose();
+        _greenBrush = null;
+        _blueBrush?.Dispose();
+        _blueBrush = null;
+        _whiteBrush?.Dispose();
+        _whiteBrush = null;
+        _hudBorderBrush?.Dispose();
+        _hudBorderBrush = null;
+        _hudBgBrush?.Dispose();
+        _hudBgBrush = null;
+        _pinBitmap?.Dispose();
+        _pinBitmap = null;
+        _backdropBitmap?.Dispose();
+        _backdropBitmap = null;
+        _diffBitmap?.Dispose();
+        _diffBitmap = null;
+        _renderTarget?.Dispose();
+        _renderTarget = null;
+        _dwriteFactory?.Dispose();
+        _dwriteFactory = null;
+        _d2dFactory?.Dispose();
+        _d2dFactory = null;
+
+        if (_hwnd != 0 && !_closed && !_disposed)
+        {
+            CreateDirect2DResources();
+        }
     }
 
     private void CreateDirect2DResources()

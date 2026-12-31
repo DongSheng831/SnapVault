@@ -424,40 +424,47 @@ internal sealed class HotkeyManager : IDisposable
 
     private unsafe nint KeyboardHookCallback(int nCode, nuint wParam, nint lParam)
     {
-        if (nCode >= 0 && (wParam == Win32.WM_KEYDOWN || wParam == Win32.WM_SYSKEYDOWN))
+        try
         {
-            var kb = (Win32.KBDLLHOOKSTRUCT*)lParam;
-            uint vk = kb->vkCode;
-
-            if (IsModifierKey(vk))
+            if (nCode >= 0 && (wParam == Win32.WM_KEYDOWN || wParam == Win32.WM_SYSKEYDOWN))
             {
-                return Win32.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
-            }
+                var kb = (Win32.KBDLLHOOKSTRUCT*)lParam;
+                uint vk = kb->vkCode;
 
-            if (vk == Win32.VK_ESCAPE)
-            {
-                _pendingCancelled = true;
-                _pendingBinding = null;
+                if (IsModifierKey(vk))
+                {
+                    return Win32.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+                }
+
+                if (vk == Win32.VK_ESCAPE)
+                {
+                    _pendingCancelled = true;
+                    _pendingBinding = null;
+                    UnhookOnly();
+                    Win32.PostMessageW(_hwnd, _completionMsgId, 0, 0);
+                    return 1;
+                }
+
+                uint modifiers = Win32.MOD_NONE;
+                if ((Win32.GetAsyncKeyState((int)Win32.VK_CONTROL) & 0x8000) != 0) modifiers |= Win32.MOD_CONTROL;
+                if ((Win32.GetAsyncKeyState((int)Win32.VK_MENU) & 0x8000) != 0) modifiers |= Win32.MOD_ALT;
+                if ((Win32.GetAsyncKeyState((int)Win32.VK_SHIFT) & 0x8000) != 0) modifiers |= Win32.MOD_SHIFT;
+                if ((Win32.GetAsyncKeyState((int)Win32.VK_LWIN) & 0x8000) != 0 ||
+                    (Win32.GetAsyncKeyState((int)Win32.VK_RWIN) & 0x8000) != 0)
+                {
+                    modifiers |= Win32.MOD_WIN;
+                }
+
+                _pendingCancelled = false;
+                _pendingBinding = new HotkeyBinding(modifiers, vk);
                 UnhookOnly();
                 Win32.PostMessageW(_hwnd, _completionMsgId, 0, 0);
                 return 1;
             }
-
-            uint modifiers = Win32.MOD_NONE;
-            if ((Win32.GetAsyncKeyState((int)Win32.VK_CONTROL) & 0x8000) != 0) modifiers |= Win32.MOD_CONTROL;
-            if ((Win32.GetAsyncKeyState((int)Win32.VK_MENU) & 0x8000) != 0) modifiers |= Win32.MOD_ALT;
-            if ((Win32.GetAsyncKeyState((int)Win32.VK_SHIFT) & 0x8000) != 0) modifiers |= Win32.MOD_SHIFT;
-            if ((Win32.GetAsyncKeyState((int)Win32.VK_LWIN) & 0x8000) != 0 ||
-                (Win32.GetAsyncKeyState((int)Win32.VK_RWIN) & 0x8000) != 0)
-            {
-                modifiers |= Win32.MOD_WIN;
-            }
-
-            _pendingCancelled = false;
-            _pendingBinding = new HotkeyBinding(modifiers, vk);
-            UnhookOnly();
-            Win32.PostMessageW(_hwnd, _completionMsgId, 0, 0);
-            return 1;
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.Error("Hotkey", "KeyboardHookCallback", ex);
         }
 
         return Win32.CallNextHookEx(_hookHandle, nCode, wParam, lParam);

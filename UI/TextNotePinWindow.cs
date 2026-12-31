@@ -271,16 +271,23 @@ internal sealed unsafe class TextNotePinWindow : IDisposable
 
     private static nint StaticWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
     {
-        TextNotePinWindow? instance = null;
-        lock (s_instancesLock)
+        try
         {
-            s_instances.TryGetValue(hWnd, out instance);
-        }
-        instance ??= s_creatingInstance;
+            TextNotePinWindow? instance = null;
+            lock (s_instancesLock)
+            {
+                s_instances.TryGetValue(hWnd, out instance);
+            }
+            instance ??= s_creatingInstance;
 
-        if (instance is not null)
+            if (instance is not null)
+            {
+                return instance.HandleMessage(hWnd, msg, wParam, lParam);
+            }
+        }
+        catch (Exception ex)
         {
-            return instance.HandleMessage(hWnd, msg, wParam, lParam);
+            DiagnosticsLog.Error("TextNotePin", $"StaticWndProc(msg=0x{msg:X})", ex);
         }
         return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
@@ -750,7 +757,60 @@ internal sealed unsafe class TextNotePinWindow : IDisposable
         }
         finally
         {
-            _renderTarget.EndDraw();
+            if (_renderTarget.EndDraw().Failure)
+            {
+                RecreateDirect2DResources();
+                if (_hwnd != 0)
+                {
+                    Win32.InvalidateRect(_hwnd, null, false);
+                }
+            }
+        }
+    }
+
+    private void RecreateDirect2DResources()
+    {
+        _bodyLayout?.Dispose();
+        _bodyLayout = null;
+        _bodyFormat?.Dispose();
+        _bodyFormat = null;
+        _headerFormat?.Dispose();
+        _headerFormat = null;
+        _toastBgBrush?.Dispose();
+        _toastBgBrush = null;
+        _emeraldDotBrush?.Dispose();
+        _emeraldDotBrush = null;
+        _blueDotBrush?.Dispose();
+        _blueDotBrush = null;
+        _amberDotBrush?.Dispose();
+        _amberDotBrush = null;
+        _slateDotBrush?.Dispose();
+        _slateDotBrush = null;
+        _tintOverlayBrush?.Dispose();
+        _tintOverlayBrush = null;
+        _whiteBrush?.Dispose();
+        _whiteBrush = null;
+        _mutedBrush?.Dispose();
+        _mutedBrush = null;
+        _textBrush?.Dispose();
+        _textBrush = null;
+        _dividerBrush?.Dispose();
+        _dividerBrush = null;
+        _headerBgBrush?.Dispose();
+        _headerBgBrush = null;
+        _acrylicBaseBrush?.Dispose();
+        _acrylicBaseBrush = null;
+        _renderTarget?.Dispose();
+        _renderTarget = null;
+        _dwriteFactory?.Dispose();
+        _dwriteFactory = null;
+        _d2dFactory?.Dispose();
+        _d2dFactory = null;
+
+        if (_hwnd != 0 && !_closed && !_disposed)
+        {
+            CreateDirect2DResources();
+            RebuildBodyLayoutAndAdaptHeight();
         }
     }
 

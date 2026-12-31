@@ -299,30 +299,37 @@ internal sealed unsafe class ScrollCaptureSession : IDisposable
 
     private static nint StaticBorderWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
     {
-        if (msg == Win32.WM_PAINT)
+        try
         {
-            Win32.BeginPaint(hWnd, out Win32.PAINTSTRUCT ps);
-            try
+            if (msg == Win32.WM_PAINT)
             {
-                Win32.GetClientRect(hWnd, out Win32.RECT rc);
-                nint blueBrush = CreateSolidBrush(0x00F6823Bu); // #3B82F6 in COLORREF (0x00BBGGRR)
+                Win32.BeginPaint(hWnd, out Win32.PAINTSTRUCT ps);
                 try
                 {
-                    if (blueBrush != 0)
+                    Win32.GetClientRect(hWnd, out Win32.RECT rc);
+                    nint blueBrush = CreateSolidBrush(0x00F6823Bu); // #3B82F6 in COLORREF (0x00BBGGRR)
+                    try
                     {
-                        FillRect(ps.hdc, ref rc, blueBrush);
+                        if (blueBrush != 0)
+                        {
+                            FillRect(ps.hdc, ref rc, blueBrush);
+                        }
+                    }
+                    finally
+                    {
+                        if (blueBrush != 0) Win32.DeleteObject(blueBrush);
                     }
                 }
                 finally
                 {
-                    if (blueBrush != 0) Win32.DeleteObject(blueBrush);
+                    Win32.EndPaint(hWnd, ref ps);
                 }
+                return 0;
             }
-            finally
-            {
-                Win32.EndPaint(hWnd, ref ps);
-            }
-            return 0;
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.Error("ScrollCapture", $"StaticBorderWndProc(msg=0x{msg:X})", ex);
         }
 
         return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -330,10 +337,17 @@ internal sealed unsafe class ScrollCaptureSession : IDisposable
 
     private static nint StaticPanelWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
     {
-        ScrollCaptureSession? inst = s_activeInstance;
-        if (inst is not null && (inst._panelHwnd == 0 || inst._panelHwnd == hWnd))
+        try
         {
-            return inst.HandlePanelMessage(hWnd, msg, wParam, lParam);
+            ScrollCaptureSession? inst = s_activeInstance;
+            if (inst is not null && (inst._panelHwnd == 0 || inst._panelHwnd == hWnd))
+            {
+                return inst.HandlePanelMessage(hWnd, msg, wParam, lParam);
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.Error("ScrollCapture", $"StaticPanelWndProc(msg=0x{msg:X})", ex);
         }
         return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
     }

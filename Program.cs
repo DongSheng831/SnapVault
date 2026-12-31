@@ -52,6 +52,19 @@ internal static unsafe class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (e.ExceptionObject is Exception ex)
+            {
+                DiagnosticsLog.Error("AppDomain", $"UnhandledException(terminating={e.IsTerminating})", ex);
+            }
+        };
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            DiagnosticsLog.Error("TaskScheduler", "UnobservedTaskException", e.Exception);
+            e.SetObserved();
+        };
+
         // Force Per-Monitor V2 DPI awareness before creating any window or querying monitor metrics.
         Win32.SetProcessDpiAwarenessContext(Win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -2431,9 +2444,43 @@ internal static unsafe class Program
                 using var hotkeyMgr = new HotkeyManager(hostHwnd, settings);
                 bool panelSmokeOk = ControlPanelWindow.RunRenderSmokeTest(vaultStore, hotkeyMgr, settings, out string panelDetail);
 
-                bool step4Ok = layeredOk && secondaryEditOk && selfHashGuardOk && freshCaptureOk && toastSmokeOk && panelSmokeOk;
+                // 6) ScrollPreviewCancelSafe: 1-row stub bounds guard + VK_C & Esc cancel on scroll preview
+                bool scrollCancelSafeOk = true;
+                try
+                {
+                    var stubBounds = new Win32.RECT(0, 0, 1920, 1080);
+                    using var stubScreen = new CapturedScreen(
+                        stubBounds,
+                        new byte[1920 * 4],
+                        [new MonitorCaptureInfo("Stub", stubBounds, Vortice.DXGI.Format.B8G8R8A8_UNorm, false, 1.0f, 1000f, Vortice.DXGI.ModeRotation.Identity)],
+                        0);
+                    string stubHex = stubScreen.FormatHexColor(960, 540);
+                    byte[] stubCrop = stubScreen.CropBgra(new Win32.RECT(100, 100, 300, 300), out int scw, out int sch);
+                    scrollCancelSafeOk &= stubHex == "#000000" && scw == 0 && sch == 0 && stubCrop.Length == 0;
+
+                    byte[] tallBgra = new byte[400 * 1200 * 4];
+                    Array.Fill(tallBgra, (byte)0x70);
+                    bool cancelCallbackInvoked = false;
+                    using CaptureOverlayWindow scrollPreview = CaptureOverlayWindow.CreateForScrollCapturePreview(
+                        tallBgra, 400, 1200, new Win32.RECT(100, 100, 500, 700), isStealthMode: false,
+                        res => cancelCallbackInvoked = !res.Confirmed);
+                    scrollPreview.Show();
+                    nint previewHwnd = FindOwnWindowByClass("SnapVault_CaptureOverlay");
+                    if (previewHwnd != 0)
+                    {
+                        Win32.SendMessageW(previewHwnd, Win32.WM_KEYDOWN, Win32.VK_C, 0);
+                        Win32.SendMessageW(previewHwnd, Win32.WM_KEYDOWN, Win32.VK_ESCAPE, 0);
+                    }
+                    scrollCancelSafeOk &= cancelCallbackInvoked;
+                }
+                catch
+                {
+                    scrollCancelSafeOk = false;
+                }
+
+                bool step4Ok = layeredOk && secondaryEditOk && selfHashGuardOk && freshCaptureOk && toastSmokeOk && panelSmokeOk && scrollCancelSafeOk;
                 allPassed &= step4Ok;
-                Log($"[4/4] Interactive Regression Audit: {(step4Ok ? "PASS" : "FAIL")} | Layered(Vault={vaultLayeredOk},Pin={pinLayeredOk},Note={noteLayeredOk}) | SecondaryEdit={secondaryEditOk} | SelfHashGuard={selfHashGuardOk} (copied={copiedToClip}) | ForceFreshDxgi={freshCaptureOk} | Toast=[{toastDetail}] | Panel=[{panelDetail}]");
+                Log($"[4/4] Interactive Regression Audit: {(step4Ok ? "PASS" : "FAIL")} | Layered(Vault={vaultLayeredOk},Pin={pinLayeredOk},Note={noteLayeredOk}) | SecondaryEdit={secondaryEditOk} | SelfHashGuard={selfHashGuardOk} (copied={copiedToClip}) | ForceFreshDxgi={freshCaptureOk} | Toast=[{toastDetail}] | Panel=[{panelDetail}] | ScrollPreviewCancelSafe={scrollCancelSafeOk}");
             }
             finally
             {
@@ -2600,95 +2647,111 @@ internal static unsafe class Program
 
     private static nint BroadcastWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
     {
-        if (s_msgTaskbarCreated != 0 && msg == s_msgTaskbarCreated)
+        try
         {
-            s_trayManager?.ReAddTrayIcon();
-            return 0;
-        }
-
-        if (s_msgActivateExisting != 0 && msg == s_msgActivateExisting)
-        {
-            s_controlPanel?.Show();
-            ActionFeedbackHub.Notify(FeedbackLevel.Info, "SnapVault 已在后台运行", "已为您打开软件控制面板", key: "activate-existing");
-            return 0;
-        }
-
-        switch (msg)
-        {
-            case Win32.WM_DISPLAYCHANGE:
-                s_capturer?.InvalidateTopology();
+            if (s_msgTaskbarCreated != 0 && msg == s_msgTaskbarCreated)
+            {
+                s_trayManager?.ReAddTrayIcon();
                 return 0;
+            }
 
-            case Win32.WM_ENDSESSION:
-                Win32.PostQuitMessage(0);
+            if (s_msgActivateExisting != 0 && msg == s_msgActivateExisting)
+            {
+                s_controlPanel?.Show();
+                ActionFeedbackHub.Notify(FeedbackLevel.Info, "SnapVault 已在后台运行", "已为您打开软件控制面板", key: "activate-existing");
                 return 0;
+            }
 
-            default:
-                return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
+            switch (msg)
+            {
+                case Win32.WM_DISPLAYCHANGE:
+                    s_capturer?.InvalidateTopology();
+                    return 0;
+
+                case Win32.WM_ENDSESSION:
+                    Win32.PostQuitMessage(0);
+                    return 0;
+
+                default:
+                    return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.Error("Broadcast", $"BroadcastWndProc(msg=0x{msg:X})", ex);
+            return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
         }
     }
 
     private static nint WndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
     {
-        switch (msg)
+        try
         {
-            case WM_APP_TRAY:
-                s_trayManager?.HandleTrayMessage(wParam, lParam);
-                return 0;
+            switch (msg)
+            {
+                case WM_APP_TRAY:
+                    s_trayManager?.HandleTrayMessage(wParam, lParam);
+                    return 0;
 
-            case Win32.WM_HOTKEY:
-                DiagnosticsLog.Info("Hotkey", $"WM_HOTKEY (0x0312) received: id={(int)wParam}, thread={Environment.CurrentManagedThreadId}");
-                s_hotkeyManager?.HandleHotkeyMessage((int)wParam);
-                return 0;
+                case Win32.WM_HOTKEY:
+                    DiagnosticsLog.Info("Hotkey", $"WM_HOTKEY (0x0312) received: id={(int)wParam}, thread={Environment.CurrentManagedThreadId}");
+                    s_hotkeyManager?.HandleHotkeyMessage((int)wParam);
+                    return 0;
 
-            case Win32.WM_CLIPBOARDUPDATE:
-                s_clipboardHelper?.HandleClipboardUpdate();
-                return 0;
+                case Win32.WM_CLIPBOARDUPDATE:
+                    s_clipboardHelper?.HandleClipboardUpdate();
+                    return 0;
 
-            case Win32.WM_TIMER:
-                if (wParam == EdgeTriggerTimerId)
-                {
-                    bool suppressEdge =
-                        s_activeOverlay is { IsOpen: true } ||
-                        s_activeScrollSession is { IsActive: true } ||
-                        s_controlPanel is { IsVisible: true };
-                    s_floatingVault?.PollEdgeTrigger(isCaptureActive: suppressEdge);
-                }
-                else
-                {
-                    s_hotkeyManager?.HandleTimer(wParam);
-                }
-                return 0;
-
-            case WM_APP_HOTKEY_RECORD_COMPLETE:
-                s_hotkeyManager?.ProcessRecordCompletion();
-                return 0;
-
-            case WM_APP_UI_DISPATCH:
-                while (s_uiDispatchQueue.TryDequeue(out Action? uiAction))
-                {
-                    try
+                case Win32.WM_TIMER:
+                    if (wParam == EdgeTriggerTimerId)
                     {
-                        uiAction();
+                        bool suppressEdge =
+                            s_activeOverlay is { IsOpen: true } ||
+                            s_activeScrollSession is { IsActive: true } ||
+                            s_controlPanel is { IsVisible: true };
+                        s_floatingVault?.PollEdgeTrigger(isCaptureActive: suppressEdge);
                     }
-                    catch
+                    else
                     {
-                        // Keep message loop resilient.
+                        s_hotkeyManager?.HandleTimer(wParam);
                     }
-                }
-                return 0;
+                    return 0;
 
-            case Win32.WM_CLOSE:
-            case Win32.WM_ENDSESSION:
-                Win32.PostQuitMessage(0);
-                return 0;
+                case WM_APP_HOTKEY_RECORD_COMPLETE:
+                    s_hotkeyManager?.ProcessRecordCompletion();
+                    return 0;
 
-            case Win32.WM_DESTROY:
-                Win32.PostQuitMessage(0);
-                return 0;
+                case WM_APP_UI_DISPATCH:
+                    while (s_uiDispatchQueue.TryDequeue(out Action? uiAction))
+                    {
+                        try
+                        {
+                            uiAction();
+                        }
+                        catch (Exception uiEx)
+                        {
+                            DiagnosticsLog.Error("UIDispatch", "Queued action failed", uiEx);
+                        }
+                    }
+                    return 0;
 
-            default:
-                return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
+                case Win32.WM_CLOSE:
+                case Win32.WM_ENDSESSION:
+                    Win32.PostQuitMessage(0);
+                    return 0;
+
+                case Win32.WM_DESTROY:
+                    Win32.PostQuitMessage(0);
+                    return 0;
+
+                default:
+                    return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.Error("MainLoop", $"WndProc(msg=0x{msg:X})", ex);
+            return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
         }
     }
 }

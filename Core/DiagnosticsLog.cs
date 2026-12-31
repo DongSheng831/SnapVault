@@ -11,6 +11,16 @@ internal static class DiagnosticsLog
 
     internal static void Info(string category, string message)
     {
+        WriteLine(category, message);
+    }
+
+    internal static void Error(string category, string context, Exception ex)
+    {
+        WriteLine(category, $"ERROR {context}: {ex.GetType().Name}: {ex.Message}{Environment.NewLine}{ex.StackTrace}");
+    }
+
+    private static void WriteLine(string category, string message)
+    {
         try
         {
             AppPaths.EnsureDirectories();

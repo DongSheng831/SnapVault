@@ -594,10 +594,17 @@ internal sealed unsafe class FloatingVaultWindow : IDisposable
 
     private static nint StaticWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
     {
-        FloatingVaultWindow? instance = s_activeInstance;
-        if (instance is not null && (instance._hwnd == 0 || instance._hwnd == hWnd))
+        try
         {
-            return instance.HandleMessage(hWnd, msg, wParam, lParam);
+            FloatingVaultWindow? instance = s_activeInstance;
+            if (instance is not null && (instance._hwnd == 0 || instance._hwnd == hWnd))
+            {
+                return instance.HandleMessage(hWnd, msg, wParam, lParam);
+            }
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.Error("FloatingVault", $"StaticWndProc(msg=0x{msg:X})", ex);
         }
         return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
