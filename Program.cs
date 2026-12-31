@@ -658,7 +658,7 @@ internal static unsafe class Program
             ActionFeedbackHub.Notify(
                 FeedbackLevel.Success,
                 "操作提示工作正常",
-                "屏幕右下角非抢焦点提示 · 鼠标穿透 · 自动避让临时库",
+                "顶部居中轻提示 · 鼠标点击穿透 · 悬停自动透明不挡操作",
                 key: "test-hud",
                 forceHud: true);
         };

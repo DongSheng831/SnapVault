@@ -15,10 +15,12 @@ namespace SnapVault.UI;
 internal sealed unsafe class FeedbackToastWindow : IDisposable
 {
     private const string WindowClassName = "SnapVault_FeedbackToast";
-    private const int LogicalWidth = 340;
-    private const int MaxActiveToasts = 3;
-    private const float OuterPad = 8f;
-    private const float CardGap = 6f;
+    private const int LogicalWidth = 300;
+    private const int MaxActiveToasts = 2;
+    private const float OuterPad = 6f;
+    private const float CardGap = 5f;
+    private const byte NormalAlpha = 235;
+    private const byte HoverGhostAlpha = 48;
     private const nuint RefreshTimerId = 0x6501;
     private const uint RefreshIntervalMs = 50;
 
@@ -48,6 +50,7 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
     private int _clientPixelH;
     private bool _isVisible;
     private bool _timerActive;
+    private byte _currentAlpha = NormalAlpha;
     private bool _disposed;
 
     // Direct2D / DirectWrite resources
@@ -188,15 +191,15 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
     {
         if (string.IsNullOrWhiteSpace(detail))
         {
-            return 46f;
+            return 38f;
         }
 
         if (detail.Contains('\n') || detail.Length > 26)
         {
-            return 68f;
+            return 58f;
         }
 
-        return 56f;
+        return 48f;
     }
 
     private float ComputeTotalDipHeight()
@@ -227,11 +230,11 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         s_activeInstance = this;
 
         _hwnd = Win32.CreateWindowExW(
-            Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE | Win32.WS_EX_TRANSPARENT,
+            Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE | Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT,
             WindowClassName,
             "SnapVault Feedback",
             Win32.WS_POPUP | Win32.WS_CLIPSIBLINGS | Win32.WS_CLIPCHILDREN,
-            0, 0, LogicalWidth, 72,
+            0, 0, LogicalWidth, 56,
             0, 0, hInstance, 0);
 
         if (_hwnd == 0)
@@ -244,6 +247,8 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         _dpi = dpiVal >= 96 ? dpiVal : 96f;
 
         DwmBackdrop.EnableAcrylic(_hwnd, darkMode: true, roundedCorners: true);
+        Win32.SetLayeredWindowAttributes(_hwnd, 0, NormalAlpha, Win32.LWA_ALPHA);
+        _currentAlpha = NormalAlpha;
         Win32.SetWindowDisplayAffinity(_hwnd, Win32.WDA_EXCLUDEFROMCAPTURE);
         CreateDirect2DResources();
     }
@@ -263,17 +268,13 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         _dpi = dpiVal >= 96 ? dpiVal : 96f;
         float scale = _dpi / 96f;
 
-        int pixelW = Math.Max(260, (int)MathF.Round(LogicalWidth * scale));
-        int pixelH = Math.Max(48, (int)MathF.Round(ComputeTotalDipHeight() * scale));
-        int margin = (int)MathF.Round(16f * scale);
+        int pixelW = Math.Max(240, (int)MathF.Round(LogicalWidth * scale));
+        int pixelH = Math.Max(42, (int)MathF.Round(ComputeTotalDipHeight() * scale));
+        int margin = (int)MathF.Round(12f * scale);
 
-        bool avoidRightVault = _isRightEdgeOccupied?.Invoke() ?? false;
-        int rightOffset = avoidRightVault
-            ? (int)MathF.Round(344f * scale)
-            : margin;
-
-        int x = Math.Max(work.Left + margin, work.Right - pixelW - rightOffset);
-        int y = Math.Max(work.Top + margin, work.Bottom - pixelH - margin);
+        // Top-center placement so it never blocks bottom-right app buttons, tray, or scrollbars.
+        int x = work.Left + Math.Max(margin, (work.Width - pixelW) / 2);
+        int y = work.Top + margin;
 
         bool sizeChanged = pixelW != _clientPixelW || pixelH != _clientPixelH;
         _clientPixelW = pixelW;
@@ -290,10 +291,34 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
             ResizeRenderTarget();
         }
 
+        UpdateHoverGhostOpacity();
+
         if (!_isVisible)
         {
             _isVisible = true;
             Win32.ShowWindow(_hwnd, Win32.SW_SHOWNOACTIVATE);
+        }
+    }
+
+    private void UpdateHoverGhostOpacity()
+    {
+        if (_hwnd == 0) return;
+
+        bool nearCursor = false;
+        if (Win32.GetCursorPos(out Win32.POINT curPt) && Win32.GetWindowRect(_hwnd, out Win32.RECT winRect))
+        {
+            const int pad = 8;
+            nearCursor = curPt.X >= winRect.Left - pad &&
+                         curPt.X <= winRect.Right + pad &&
+                         curPt.Y >= winRect.Top - pad &&
+                         curPt.Y <= winRect.Bottom + pad;
+        }
+
+        byte targetAlpha = nearCursor ? HoverGhostAlpha : NormalAlpha;
+        if (targetAlpha != _currentAlpha)
+        {
+            _currentAlpha = targetAlpha;
+            Win32.SetLayeredWindowAttributes(_hwnd, 0, targetAlpha, Win32.LWA_ALPHA);
         }
     }
 
@@ -354,6 +379,10 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
         {
             UpdatePlacementAndShow();
         }
+        else
+        {
+            UpdateHoverGhostOpacity();
+        }
 
         Win32.InvalidateRect(_hwnd, null, false);
     }
@@ -406,6 +435,9 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
 
             case Win32.WM_MOUSEACTIVATE:
                 return 3; // MA_NOACTIVATE
+
+            case 0x0084: // WM_NCHITTEST -> HTTRANSPARENT for full click-through
+                return -1;
 
             case Win32.WM_SIZE:
                 _clientPixelW = (int)(lParam.ToInt64() & 0xFFFF);
@@ -504,28 +536,28 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
                 string badgeGlyph = GetLevelGlyph(item.Level);
 
                 // Left 3.5px accent bar
-                var accentBar = new RectangleF(cardRect.Left + 4f, cardRect.Top + 7f, 3.5f, cardH - 14f);
-                _renderTarget.FillRoundedRectangle(new RoundedRectangle(accentBar, 1.75f, 1.75f), accentBrush);
+                var accentBar = new RectangleF(cardRect.Left + 4f, cardRect.Top + 6f, 3.0f, cardH - 12f);
+                _renderTarget.FillRoundedRectangle(new RoundedRectangle(accentBar, 1.5f, 1.5f), accentBrush);
 
                 // Semantic circle badge
-                float badgeCx = cardRect.Left + 21f;
-                float badgeCy = cardRect.Top + (string.IsNullOrWhiteSpace(item.Detail) ? cardH * 0.5f : 19f);
-                _renderTarget.FillEllipse(new Ellipse(new Vector2(badgeCx, badgeCy), 8.5f, 8.5f), accentBrush);
+                float badgeCx = cardRect.Left + 19f;
+                float badgeCy = cardRect.Top + (string.IsNullOrWhiteSpace(item.Detail) ? cardH * 0.5f : 16f);
+                _renderTarget.FillEllipse(new Ellipse(new Vector2(badgeCx, badgeCy), 7.5f, 7.5f), accentBrush);
                 _renderTarget.DrawText(
                     badgeGlyph,
                     _badgeFormat!,
                     new Rect(badgeCx - 6f, badgeCy - 6.5f, 12f, 13f),
                     _whiteBrush!);
 
-                float textLeft = cardRect.Left + 36f;
-                float textWidth = Math.Max(80f, cardRect.Right - textLeft - 10f);
+                float textLeft = cardRect.Left + 32f;
+                float textWidth = Math.Max(80f, cardRect.Right - textLeft - 8f);
 
                 if (string.IsNullOrWhiteSpace(item.Detail))
                 {
                     _renderTarget.DrawText(
                         item.Title,
                         _titleFormat!,
-                        new Rect(textLeft, cardRect.Top + (cardH - 18f) * 0.5f, textWidth, 20f),
+                        new Rect(textLeft, cardRect.Top + (cardH - 18f) * 0.5f, textWidth, 18f),
                         _titleBrush!);
                 }
                 else
@@ -533,12 +565,12 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
                     _renderTarget.DrawText(
                         item.Title,
                         _titleFormat!,
-                        new Rect(textLeft, cardRect.Top + 8f, textWidth, 18f),
+                        new Rect(textLeft, cardRect.Top + 6f, textWidth, 16f),
                         _titleBrush!);
                     _renderTarget.DrawText(
                         item.Detail,
                         _detailFormat!,
-                        new Rect(textLeft, cardRect.Top + 27f, textWidth, cardH - 33f),
+                        new Rect(textLeft, cardRect.Top + 23f, textWidth, cardH - 27f),
                         _detailBrush!);
                 }
 
@@ -700,11 +732,13 @@ internal sealed unsafe class FeedbackToastWindow : IDisposable
             toast.ShowToast(FeedbackLevel.Stealth, "无痕模式", "新截图仅进剪贴板不落盘", 2500, "smoke-3");
             toast.Render();
             int countBeforeDismiss = toast.ActiveCount;
-            toast.DismissByKey("smoke-2");
+            toast.DismissByKey("smoke-3");
             toast.Render();
             int countAfterDismiss = toast.ActiveCount;
-            bool ok = toast.IsVisible && countBeforeDismiss == 3 && countAfterDismiss == 2;
-            detail = $"Toast {toast._clientPixelW}x{toast._clientPixelH}, Count={countBeforeDismiss}->{countAfterDismiss}";
+            nint exStyle = Win32.GetWindowLongPtrW(toast._hwnd, Win32.GWL_EXSTYLE);
+            bool clickThrough = (exStyle & (nint)Win32.WS_EX_LAYERED) != 0 && (exStyle & (nint)Win32.WS_EX_TRANSPARENT) != 0;
+            bool ok = toast.IsVisible && countBeforeDismiss == 2 && countAfterDismiss == 1 && clickThrough;
+            detail = $"Toast {toast._clientPixelW}x{toast._clientPixelH}, Count={countBeforeDismiss}->{countAfterDismiss}, ClickThrough={clickThrough}";
             return ok;
         }
         catch (Exception ex)

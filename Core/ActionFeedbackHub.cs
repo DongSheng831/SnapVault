@@ -151,7 +151,7 @@ internal static class ActionFeedbackHub
         }
 
         int resolvedDuration = durationMs == 0
-            ? (level is FeedbackLevel.Warning or FeedbackLevel.Error ? 3600 : 2600)
+            ? (level is FeedbackLevel.Warning or FeedbackLevel.Error ? 3000 : 1800)
             : durationMs;
 
         bool showHud = settings is not null && (settings.EnableActionHud || forceHud);
